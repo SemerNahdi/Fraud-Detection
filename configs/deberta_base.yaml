@@ -1,0 +1,4 @@
+# Only the differences from the defaults in src/fraud_detector/config.py.
+# The larger backbone described in the project PDF; needs roughly twice the GPU memory.
+model:
+  backbone: microsoft/deberta-v3-base

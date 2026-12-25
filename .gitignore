@@ -1,53 +1,27 @@
-# Byte-compiled / optimized / DLL files
+# Python
 __pycache__/
 *.py[cod]
-*$py.class
-
-# Jupyter Notebook checkpoints
-.ipynb_checkpoints/
-
-# Environment files
-.env
-.venv/
-env/
-venv/
-ENV/
-env.bak/
-venv.bak/
-
-# Python packages
-*.egg
 *.egg-info/
-dist/
-build/
-.eggs/
-
-# Data files (if you don't want to track large datasets)
-data/
-*.csv
-*.jsonl
-
-# Logs
-*.log
-
-# VSCode
-.vscode/
-
-# Mac / Linux / Windows system files
-.DS_Store
-Thumbs.db
-
-# Pytest / coverage
+/build/
+/dist/
+.ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/
 .coverage
 htmlcov/
-.tox/
-nosetests.xml
-coverage.xml
-*.cover
-.hypothesis/
 
-# Wordcloud / figures cache
-*.png
-*.jpg
-*.jpeg
-*.svg
+# Environments and secrets
+.env
+.venv/
+venv/
+
+# Generated. Anchored to this folder so src/fraud_detector/data/ stays tracked.
+/data/
+/runs/
+/artifacts/
+*.log
+
+# Editors and operating systems
+.vscode/
+.DS_Store
+Thumbs.db

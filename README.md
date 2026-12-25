@@ -1,96 +1,128 @@
-# Multi-Domain Fraud Detection using DeBERTa and LoRA 
+# Multi-Domain Fraud Detection with DeBERTa-v3 and LoRA
 
-This project implements a robust fraud detection system designed to identify deceptive content across multiple domains (phishing, fake news, product reviews, etc.). By leveraging the power of **DeBERTa-v3** and **Parameter-Efficient Fine-Tuning (PEFT)** with **LoRA**, we achieve state-of-the-art performance while maintaining computational efficiency.
+Scores text for fraud in seven domains: phishing emails, fake news, political statements, product
+reviews, job scams, SMS and Twitter rumours. One frozen DeBERTa-v3 backbone carries a shared LoRA
+adapter and a small extra adapter per domain.
 
----
+- Dataset: [DIFrauD](https://huggingface.co/datasets/redasers/difraud) (95,854 texts)
+- Product overview: [PDF](./Fraud%20detector%20.pdf)
+- Related: [frontend](https://github.com/SemerNahdi/Fraud-Dector-Frontend---PhantomRisk),
+  [Gmail extension](https://github.com/SemerNahdi/gmail-phishing-extension)
 
-## 💾 Dataset Link
+## Quick start
 
-Access the comprehensive dataset used for this project on Hugging Face:
+Run everything from this folder. Training needs a CUDA GPU to finish in reasonable time.
 
-🔗 **[DIFraud Dataset - Hugging Face](https://huggingface.co/datasets/redasers/difraud?utm_source=chatgpt.com)**
+```bash
+pip install -r requirements.txt
 
----
+python -m fraud_detector.cli download    # pinned dataset revision -> data/raw/
+python -m fraud_detector.cli prepare     # validate, clean, deduplicate, split -> data/processed/
+python -m fraud_detector.cli baseline    # word-count baseline on the same splits (CPU, minutes)
+python -m fraud_detector.cli train       # all stages -> artifacts/bundle/
+python -m fraud_detector.cli evaluate    # test metrics -> artifacts/bundle/test_metrics.json
+python -m fraud_detector.cli export      # ONNX, checked against PyTorch
+python -m fraud_detector.cli predict "URGENT: verify your account"
+python -m fraud_detector.cli serve       # http://127.0.0.1:8000/docs
+```
 
-## 🚀 Ecosystem & Resources
+If training is interrupted, run `train` again: it continues from the last evaluation and gives the
+same weights as an uninterrupted run (bit-identical on CPU; GPU kernels can differ slightly). `train --restart` starts over.
 
-Explore the complete Fraud Detection ecosystem:
+## Configuration
 
-*   **🖥️ Frontend Dashboard**: [PhantomRisk Frontend](https://github.com/SemerNahdi/Fraud-Dector-Frontend---PhantomRisk)
-*   **🔌 Browser Extension**: [Gmail Phishing Extension](https://github.com/SemerNahdi/gmail-phishing-extension)
-*   **📄 Product Documentation**: [Fraud Detector Overview (PDF)](./Fraud%20detector%20.pdf)
+Every setting, domain and default is in [`config.py`](src/fraud_detector/config.py). Override with
+a YAML file, or per setting; unknown names are errors.
 
----
+```bash
+python -m fraud_detector.cli --config configs/deberta_base.yaml --set train.batch_size=16 train
+```
 
+## How it works
 
+```
+text -> clean -> tokenize -> DeBERTa-v3 (frozen)
+                              + shared adapter --------------------> domain classifier (routing)
+                              + shared adapter + domain adapter ---> fraud head -> calibration
+```
 
-## 🔍 1. Understanding Steps
+1. **Shared stage.** The shared adapter, a fraud head and a domain classifier train on all domains.
+   Loss: `0.7 * fraud + 0.3 * domain`.
+2. **Domain stages.** The shared adapter is frozen. Each domain trains its own adapter and head on
+   top of it, starting from exactly the shared model's behaviour. If training never beats that
+   starting point on validation data, the domain keeps it.
+3. **Calibration.** Per domain, validation data sets the mapping from scores to probabilities and
+   the decision threshold.
 
-The following steps were taken to explore and understand the dataset's characteristics before model development:
+| Topic | Choice |
+|---|---|
+| Splits | Copies of a message (same text up to digits, links, punctuation and small edits) always stay in one split. `data.split_strategy=official` keeps the publisher's test set and drops training rows that copy it. |
+| Entity splits | DIFrauD has no sender or speaker column. If you add a `group_id` field to the raw rows, rows sharing it also stay together. |
+| Imbalance | Class weights balanced within each domain and capped. `train.focal_gamma=2` switches to focal loss. |
+| Long texts | The first 75% and last 25% of the token budget are kept. Budgets are per domain. |
+| Pooling | Mean over the text's tokens. |
+| Batching | Similar lengths together, padded to the longest row. `train.batch_size` rows per optimizer step, split into forward passes of at most `train.max_batch_tokens` padded tokens. If the GPU runs out of memory, lower the token budget: learning is unaffected. |
+| Threshold | Per domain, the cut with the best mean F1 of both classes. Fraud F1 alone would flag nearly every political statement, because most of them are labelled fraud. |
+| Precision | `auto`: bf16 where the GPU supports it natively, fp16 otherwise (e.g. T4), fp32 on CPU. |
+| Model selection | Mean average precision over domains, plus routing recall in the shared stage. |
 
-1.  **Data Ingestion**: Loading diverse JSONL datasets covering 7 distinct domains:
-    *   Phishing emails
-    *   Fake news articles
-    *   Political statements
-    *   Product reviews
-    *   Job scams
-    *   SMS/Text scams
-    *   Twitter rumors
-2.  **General Statistics**: Analyzed sample distributions, deceptive vs. non-deceptive ratios, and average text lengths per domain.
-3.  **Visual Exploratory Data Analysis (EDA)**:
-    *   **Label Distribution**: Identified class imbalances (notably in Job Scams).
-    *   **Text Length Analysis**: Studied character and word counts across labels.
-    *   **Word Frequency & N-grams**: Extracted top meaningful words after removing custom stopwords (e.g., "http", "click", "email").
-    *   **Word Clouds**: Visualized semantic differences between deceptive and legitimate content.
-    *   **Sentiment Analysis**: Used VADER to compare emotional tones across different domains.
-    *   **Vocabulary Richness**: Measured the ratio of unique words to total words to detect linguistic patterns in fraud.
+## Scores to beat
 
----
+`baseline` trains TF-IDF and a linear SVM per domain, then calibrates and scores them like the real
+model. Fraud scores on the test split of the default `prepare` settings:
 
-## ⚙️ 2. Processing Steps
+| Domain | F1 | Average precision |
+|---|---|---|
+| phishing | 0.981 | 0.996 |
+| fake_news | 0.937 | 0.986 |
+| political_statements | 0.694 | 0.767 |
+| product_reviews | 0.622 | 0.707 |
+| job_scams | 0.736 | 0.806 |
+| sms | 0.955 | 0.984 |
+| twitter_rumours | 0.811 | 0.883 |
+| **macro** | **0.819** | **0.876** |
 
-Data preparation focused on cleaning and feature engineering to enhance model sensitivity:
+The transformer has most to add on political statements, product reviews, job scams and Twitter.
 
-1.  **Text Cleaning & Normalization**:
-    *   Stripped HTML tags using `BeautifulSoup`.
-    *   Normalized identifiers: Replaced specific URLs, emails, and emojis with tokens like `<URL>`, `<EMAIL>`, and `<EMOJI>`.
-    *   Standardized punctuation and whitespace for better tokenization.
-2.  **Semantic Keyword Expansion**:
-    *   Generated an expanded fraud cue list using `SentenceTransformers`. Base keywords like "urgent" or "winner" were semantically expanded to include related terms, increasing detection coverage.
-3.  **Feature Engineering**:
-    *   Extracted counts for URLs, emails, and expanded suspicious keywords.
-    *   Added binary indicators for the presence of fraud cues.
-4.  **Tokenization**:
-    *   Utilized **DeBERTa-v3** tokenizer with **stride-based overlapping** for long documents, ensuring no critical information is lost during truncation.
-5.  **Class Weight Calibration**:
-    *   Computed balanced class weights to mitigate the impact of highly imbalanced datasets during training.
+`evaluate` reports precision, recall, F1, average precision, ROC-AUC, expected calibration error and
+Brier score per domain, as a macro average over domains and as a micro average over all rows. It
+does so for the shared model and the domain adapters, before and after calibration, and reports
+domain routing accuracy.
 
----
+## Inference
 
-## 🏗️ 3. Model Architecture
+`predict` and `serve` accept `--backend torch` (default), `onnx` or `onnx-int8`. One ONNX file
+serves all domains. `onnx-int8` quantizes only the embedding table: about half the size, similar
+speed. `export` refuses an ONNX file that disagrees with PyTorch and drops an int8 file that changes
+more than 2% of decisions.
 
-The core architecture utilizes a **Multi-Task Learning** approach combined with **LoRA adapters** for maximum adaptability.
+| Route | Purpose |
+|---|---|
+| `POST /v1/predict` | Detect each text's domain, then score it |
+| `POST /v1/predict/{domain}` | Score texts from a known domain |
+| `GET /health` | Status and domain list |
 
-### Backbone: DeBERTa-v3
-We use **Microsoft's DeBERTa-v3** as the backbone, which improves upon BERT/RoBERTa using disentangled attention and an enhanced mask decoder.
+```json
+{"texts": ["URGENT: verify your account"]}
+```
 
-### Parameter-Efficient Fine-Tuning (LoRA)
-Instead of fine-tuning millions of parameters, we inject **Low-Rank Adapters (LoRA)** into the attention matrices (`query_proj`, `value_proj`, `key_proj`). This significantly reduces the memory footprint and prevents catastrophic forgetting.
+Each prediction has `domain`, `domain_confidence`, `fraud_probability`, `threshold` and `is_fraud`.
+The API has no authentication and listens on localhost only; put it behind a gateway before exposing
+it. Allowed browser origins are set in `serve.cors_origins`.
 
-### Multi-Task Design
-To encourage the model to learn domain-agnostic fraud features, we implemented a dual-head architecture:
-1.  **Shared Adapter**: Captures cross-domain deceptive patterns.
-2.  **Fraud Classifier Head**: Binary classification (Real vs. Deceptive).
-3.  **Domain Classifier Head**: Classifies the source domain (e.g., "SMS" vs. "Fake News"), forcing the backbone to learn high-level features that generalize across contexts.
+## Layout
 
-**Loss Function**:
-$$Loss = 0.7 \times \text{Fraud\_Loss} + 0.3 \times \text{Domain\_Loss}$$
-![Fraud Detection Architecture Overview](./Architecture.png)
----
+```
+src/fraud_detector/
+  config.py        domains, labels, hyperparameters, paths
+  data/            ingest, preprocess, split, prepare, dataset (batching and padding)
+  model.py         backbone, stacked adapters, heads
+  training/        losses, loop, checkpoint, pipeline
+  evaluation/      metrics, calibration, scoring, baseline
+  inference/       bundle, predictor, export, api
+  cli.py
+tests/             offline; a tiny random DeBERTa trained on all seven domains
+notebooks/         exploratory analysis (pip install -e .[eda])
+```
 
-## 🖼️ Project Visuals
-
-![Fraud Detection Architecture Overview](./image.png)
-
-
----
+Run the tests with `python -m pytest`.

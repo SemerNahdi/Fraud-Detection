@@ -1,24 +1,2 @@
-torch
-transformers
-datasets
-peft
-fastapi
-uvicorn
-pydantic
-shap
-scikit-learn
-pandas
-matplotlib
-seaborn
-nltk
-wordcloud
-textstat
-datasets
-transformers
-tldextract
-python-dotenv
-emoji
-beautifulsoup4
-sentence_transformers
-protobuf 
-tiktoken
+# Dependencies are declared once, in pyproject.toml.
+-e .[serve,onnx,dev]
