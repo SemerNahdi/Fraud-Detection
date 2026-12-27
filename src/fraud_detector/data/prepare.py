@@ -5,8 +5,11 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import numpy as np
+
 from ..config import DOMAINS, SPLITS, Config
 from ..errors import DataError
+from ..files import read_json, write_durable, write_json
 from ..logs import EventLogger
 from .ingest import Example, load_raw
 from .preprocess import clean_text
@@ -41,10 +44,14 @@ def _deduplicate(examples: list[Example], clean: list[str], groups: list[int]):
 
 def prepare(cfg: Config) -> dict:
     """Write ``{train,validation,test}.jsonl`` and return the manifest."""
+    raw_digest = _raw_digest(cfg.paths.raw_dir)
     examples = load_raw(cfg.paths.raw_dir)
     clean = [clean_text(e.text) for e in examples]
     groups = assign_groups(examples, clean, cfg.data.near_duplicate_threshold)
-    examples, clean, groups, dropped = _deduplicate(examples, clean, groups)
+    published = cfg.data.split_strategy == "published"
+    dropped: Counter = Counter()
+    if not published:  # that split keeps every released row, to match published results
+        examples, clean, groups, dropped = _deduplicate(examples, clean, groups)
     splits = assign_splits(examples, groups, cfg.data, cfg.train.seed)
     dropped["leaks_into_later_split"] = splits.count(None)
 
@@ -54,27 +61,58 @@ def prepare(cfg: Config) -> dict:
             rows[split].append(
                 {"domain": example.domain, "label": example.label, "group": group, "text": text}
             )
-    assert_no_leakage({name: {r["group"] for r in rows[name]} for name in SPLITS})
+    if not published:
+        assert_no_leakage({name: {r["group"] for r in rows[name]} for name in SPLITS})
     _check_labels(rows)
 
     out = cfg.paths.processed_dir
-    out.mkdir(parents=True, exist_ok=True)
     hashes = {}
     for name in SPLITS:
         payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows[name]).encode()
-        (out / f"{name}.jsonl").write_bytes(payload)
+        write_durable(out / f"{name}.jsonl", payload)
         hashes[name] = hashlib.sha256(payload).hexdigest()
     counts = {name: {d: _count(rows[name], d) for d in DOMAINS} for name in SPLITS}
     manifest = {
         "data": cfg.data.model_dump(mode="json"),
         "seed": cfg.train.seed,
+        "raw_sha256": raw_digest,
         "dropped": dict(dropped),
         "counts": counts,
         "sha256": hashes,
     }
-    (out / _MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    # Last, so an interrupted `prepare` leaves files that fail the hash check.
+    write_json(out / _MANIFEST, manifest)
     log.info("prepared", rows={n: len(r) for n, r in rows.items()}, dropped=dict(dropped))
     return manifest
+
+
+def _raw_digest(raw_dir: Path) -> str:
+    digest = hashlib.sha256()
+    for path in (raw_dir / d / f"{s}.jsonl" for d in DOMAINS for s in SPLITS):
+        if path.is_file():  # load_raw reports missing files
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def prepare_if_needed(cfg: Config) -> None:
+    """Keep intact prepared data made from the same raw files with the same settings.
+
+    Besides saving time, this keeps the rows fixed for the whole of a long experiment, even if a
+    library is upgraded in between.
+    """
+    manifest = read_json(cfg.paths.processed_dir / _MANIFEST) or {}
+    wanted = {
+        "data": cfg.data.model_dump(mode="json"),
+        "seed": cfg.train.seed,
+        "raw_sha256": _raw_digest(cfg.paths.raw_dir),
+    }
+    if all(manifest.get(key) == value for key, value in wanted.items()):
+        try:
+            load_prepared(cfg.paths.processed_dir)
+            return
+        except DataError as exc:
+            log.warning("prepared_data_damaged", error=str(exc))
+    prepare(cfg)
 
 
 def _count(rows: list[dict], domain: str) -> dict[str, int]:
@@ -88,6 +126,12 @@ def _check_labels(rows: dict[str, list[dict]]) -> None:
             counts = _count(rows[name], domain)
             if not all(counts.values()):
                 raise DataError(f"{domain}/{name} needs both labels, got {counts}")
+
+
+def seen_in_training(rows: dict[str, list[dict]]) -> np.ndarray:
+    """Which test rows have a near-copy in train or validation. Only ``published`` has any."""
+    known = {r["group"] for name in ("train", "validation") for r in rows[name]}
+    return np.array([r["group"] in known for r in rows["test"]], dtype=bool)
 
 
 def load_prepared(processed_dir: Path) -> tuple[dict[str, list[dict]], str]:
@@ -106,6 +150,9 @@ def load_prepared(processed_dir: Path) -> tuple[dict[str, list[dict]], str]:
         if hashlib.sha256(payload).hexdigest() != manifest["sha256"][name]:
             raise DataError(f"{path} does not match its manifest; run `prepare` again")
         rows[name] = [json.loads(line) for line in payload.decode().split("\n") if line]
-    assert_no_leakage({name: {r["group"] for r in rows[name]} for name in SPLITS})
+    if manifest["data"]["split_strategy"] == "published":
+        log.warning("test_split_contains_training_copies", rows=int(seen_in_training(rows).sum()))
+    else:
+        assert_no_leakage({name: {r["group"] for r in rows[name]} for name in SPLITS})
     digest = hashlib.sha256("".join(manifest["sha256"][n] for n in SPLITS).encode())
     return rows, digest.hexdigest()[:16]

@@ -11,10 +11,11 @@ adapter and a small extra adapter per domain.
 
 ## Quick start
 
-Run everything from this folder. Training needs a CUDA GPU to finish in reasonable time.
+Run everything from this folder. An NVIDIA GPU is used if there is one, otherwise the CPU; see
+[Hardware](#hardware).
 
 ```bash
-pip install -r requirements.txt
+python install.py                        # picks the PyTorch build for this computer
 
 python -m fraud_detector.cli download    # pinned dataset revision -> data/raw/
 python -m fraud_detector.cli prepare     # validate, clean, deduplicate, split -> data/processed/
@@ -26,8 +27,33 @@ python -m fraud_detector.cli predict "URGENT: verify your account"
 python -m fraud_detector.cli serve       # http://127.0.0.1:8000/docs
 ```
 
-If training is interrupted, run `train` again: it continues from the last evaluation and gives the
-same weights as an uninterrupted run (bit-identical on CPU; GPU kernels can differ slightly). `train --restart` starts over.
+If training is interrupted, run `train` again: it continues from the last checkpoint, at most a minute
+of training earlier, and gives the same weights as an uninterrupted run (bit-identical on CPU; GPU
+kernels can differ slightly). `train --restart` starts over. For long runs see
+[Running unattended](#running-unattended).
+
+## Hardware
+
+Nothing has to be set. `python -m fraud_detector.cli hardware` shows what was found.
+
+| Computer | What training does |
+|---|---|
+| NVIDIA GPU | Uses it, with bf16 or fp16. An experiment on several GPUs trains one run on each. |
+| No NVIDIA GPU | Uses all physical CPU cores, and bf16 if the CPU computes in it natively. An experiment first measures for about a minute how many trainings to run side by side, within the free memory. |
+| NVIDIA GPU that PyTorch cannot use | Stops and says how to fix it, instead of silently using the CPU. |
+
+- The measurement is kept in `runs/experiment/hardware.json`. It is repeated on another computer, or if
+  memory was the limit and more is free on a later start. A training needs about 2.3 GB; close other
+  programs before starting.
+- Keep a laptop plugged in: on battery, the same work took about twice as long.
+- While training on Windows, the computer does not go to sleep by itself. Closing a laptop's lid still can.
+- To decide yourself: `train.device`, `train.threads`, `train.precision`, `experiment.parallel_runs`.
+- Integrated Intel and AMD GPUs are not used.
+
+A full training is at most 8 passes over 10 million tokens, plus validation. On a 12-core laptop CPU
+(Core Ultra 7 255U, about 1,100 tokens/s) that is up to a day, and up to 6 days for the 6 trainings of
+the default experiment. Early stopping can end it sooner. `--set experiment.seeds=[1]` runs a third
+of it; add the other seeds later by running with all of them, and finished runs are kept.
 
 ## Configuration
 
@@ -56,14 +82,14 @@ text -> clean -> tokenize -> DeBERTa-v3 (frozen)
 
 | Topic | Choice |
 |---|---|
-| Splits | Copies of a message (same text up to digits, links, punctuation and small edits) always stay in one split. `data.split_strategy=official` keeps the publisher's test set and drops training rows that copy it. |
+| Splits | Copies of a message (same text up to digits, links, punctuation and small edits) always stay in one split. `data.split_strategy` can select the publisher's split instead; see [Experiments](#experiments). |
 | Entity splits | DIFrauD has no sender or speaker column. If you add a `group_id` field to the raw rows, rows sharing it also stay together. |
 | Imbalance | Class weights balanced within each domain and capped. `train.focal_gamma=2` switches to focal loss. |
 | Long texts | The first 75% and last 25% of the token budget are kept. Budgets are per domain. |
 | Pooling | Mean over the text's tokens. |
-| Batching | Similar lengths together, padded to the longest row. `train.batch_size` rows per optimizer step, split into forward passes of at most `train.max_batch_tokens` padded tokens. If the GPU runs out of memory, lower the token budget: learning is unaffected. |
+| Batching | Similar lengths together, padded to the longest row. `train.batch_size` rows per optimizer step, split into forward passes of at most `train.max_batch_tokens` padded tokens. Running out of memory splits batches further; learning is unaffected. |
 | Threshold | Per domain, the cut with the best mean F1 of both classes. Fraud F1 alone would flag nearly every political statement, because most of them are labelled fraud. |
-| Precision | `auto`: bf16 where the GPU supports it natively, fp16 otherwise (e.g. T4), fp32 on CPU. |
+| Precision | `auto`: bf16 where the GPU supports it natively, fp16 otherwise (e.g. T4). On a CPU: bf16 if native, otherwise fp32. |
 | Model selection | Mean average precision over domains, plus routing recall in the shared stage. |
 
 ## Scores to beat
@@ -88,6 +114,89 @@ The transformer has most to add on political statements, product reviews, job sc
 Brier score per domain, as a macro average over domains and as a micro average over all rows. It
 does so for the shared model and the domain adapters, before and after calibration, and reports
 domain routing accuracy.
+
+## Experiments
+
+One command trains and scores every combination of split, variant and seed, and writes
+`runs/experiment/results.md` and `results.json`:
+
+```bash
+python -m fraud_detector.cli experiment --baseline-only    # word-count model only, no GPU
+python -m fraud_detector.cli run                           # 3 seeds x 2 splits = 6 full trainings
+```
+
+`run` is `experiment` under a supervisor that restarts it after failures. It also downloads and prepares
+the data.
+
+Run it again after an interruption: finished runs are skipped, the current one resumes, and a failed
+run is retried. Tables are updated after every run. A folder that holds runs with other settings is
+refused, so give each new experiment its own `experiment.directory`.
+
+| Split | Contents |
+|---|---|
+| `published` | DIFrauD exactly as released, for comparison with published results. Its training data contains near-copies of test rows. |
+| `official` | The same test set, but training and validation rows that copy it are removed. |
+| `group` | Our own leak-free split, the default for `prepare`. Not in an experiment unless listed. |
+
+The rows of a split are identical for all seeds; a seed changes only the training. Ablations are named
+lists of setting changes, and the first one is the reference for the others:
+
+```yaml
+experiment:
+  seeds: [1, 2, 3, 4, 5]
+  splits: [published, official, group]
+  variants:
+    stacked: []
+    rank_32: [model.lora_r=32, model.lora_alpha=64]
+    focal: [train.focal_gamma=2]
+```
+
+The tables contain, per split: mean and standard deviation over seeds, 95% paired bootstrap intervals for
+the differences between systems, and scores per domain. With both `published` and `official`, they
+also show how much training on near-copies raises the scores on the same test rows: for the
+word-count model, fraud F1 rises by 0.018 [0.008, 0.030], mostly on job scams. The bootstrap resamples whole groups of near-copies as well as seeds. For comparison
+with papers use *Fraud F1 (untuned)* on `published`: PreXIA
+([Boumber et al., 2024](https://aclanthology.org/2024.lrec-main.468/)) reports 0.864 there, from one
+seed. *Flag everything* is included because on some domains it is hard to beat.
+
+## Running unattended
+
+```bash
+python -m fraud_detector.cli run          # the experiment
+python -m fraud_detector.cli run train    # one training, after `download` and `prepare`
+```
+
+Whatever happens, the way to continue is the same command again, with the same settings.
+
+| Event | What happens |
+|---|---|
+| Power cut, reboot, killed process | Run the command again. At most `train.checkpoint_minutes` (1) of training is repeated. |
+| Ctrl+C, shutdown signal | The current step is saved, then it stops. A second Ctrl+C stops at once. |
+| Crash, GPU error, killed for memory | Restarted automatically. After 6 crashes in a row without a new checkpoint it stops and points to the log. |
+| Hang | Restarted after 30 minutes without any progress (`--stall-minutes`). |
+| Connection lost | Training does not use the network. Downloads are retried until the connection is back. |
+| SSH session or terminal closed | Linux: keeps running. Windows: closing the window stops it like a reboot. |
+| Out of memory | The batch is split into smaller passes and training goes on; learning is unaffected. |
+| GPU missing after a reboot | Waits and retries instead of continuing on the CPU. `train.device=cpu` overrides this. |
+| Disk full | Training goes on and saves again when there is space. |
+| Damaged file | Detected by checksum. Checkpoints fall back to the previous one; data, results and the backbone are made or fetched again. |
+| Supervisor killed | Its trainings save and stop within seconds, so the command can be started again at once. |
+| One of several parallel trainings crashes | It restarts by itself while the others go on. If it gets nowhere, it is tried again alone at the end. |
+| Started twice | The second process refuses to run. |
+| Different settings or data | Refused, so results never mix. Memory, worker, device and checkpoint settings may change midway. |
+
+Everything the run prints is also in `runs/experiment/log.jsonl`. Losing the disk itself is not covered: copy
+`runs/experiment/` elsewhere now and then.
+
+To continue by itself after a reboot, let the system start the same command. Linux (`crontab -e`):
+
+```
+@reboot cd /path/to/this/folder && /path/to/python -m fraud_detector.cli run
+```
+
+Windows: in Task Scheduler, create a task with the trigger *At startup*, the program
+`C:\path\to\python.exe`, the arguments `-m fraud_detector.cli run`, *Start in* set to this folder, and
+*Stop the task if it runs longer than* switched off. Remove the entry when the experiment is finished.
 
 ## Inference
 
@@ -117,10 +226,17 @@ src/fraud_detector/
   config.py        domains, labels, hyperparameters, paths
   data/            ingest, preprocess, split, prepare, dataset (batching and padding)
   model.py         backbone, stacked adapters, heads
-  training/        losses, loop, checkpoint, pipeline
-  evaluation/      metrics, calibration, scoring, baseline
+  training/        losses, loop, checkpoint, interrupt, pipeline
+  evaluation/      metrics, calibration, scoring, baseline, bootstrap
+  experiment/      multi-seed, multi-split runner, parallel trainings, results tables
   inference/       bundle, predictor, export, api
+  hardware.py      device, cores and memory; plan for parallel trainings (benchmark.py)
+  fast.py          faster attention and CPU dropout, same results and parameters
+  files.py         power-loss-safe writes, locking
+  network.py       download retries
+  supervisor.py    restarts for unattended runs
   cli.py
+install.py         installs everything with the right PyTorch build
 tests/             offline; a tiny random DeBERTa trained on all seven domains
 notebooks/         exploratory analysis (pip install -e .[eda])
 ```

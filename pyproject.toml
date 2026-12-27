@@ -17,6 +17,7 @@ dependencies = [
     "tiktoken",
     "protobuf",
     "numpy>=1.26",
+    "psutil>=5.9",
     "scikit-learn>=1.4",
     "pydantic>=2.7",
     "pyyaml>=6",

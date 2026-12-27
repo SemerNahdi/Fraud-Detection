@@ -148,6 +148,8 @@ def assign_splits(
     examples: list[Example], groups: list[int], cfg: DataConfig, seed: int
 ) -> list[str | None]:
     """A split per row; ``None`` means drop the row."""
+    if cfg.split_strategy == "published":
+        return [e.source_split for e in examples]
     if cfg.split_strategy == "official":
         return _official_split(examples, groups)
     return _group_split(examples, groups, cfg, seed)

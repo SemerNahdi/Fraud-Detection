@@ -14,6 +14,7 @@ from ..data.dataset import pad
 from ..data.preprocess import clean_text, encode
 from ..errors import BundleError, InputError
 from ..evaluation.calibration import margin
+from ..fast import accelerate
 from ..model import VARIANTS, MultiDomainFraudModel
 from .bundle import BundleInfo, load_bundle_tokenizer, load_info, load_model
 
@@ -86,7 +87,8 @@ class FraudPredictor:
         pad_id = tokenizer.pad_token_id
         if backend == "torch":
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            return cls(TorchBackend(load_model(directory, info, device), pad_id), tokenizer, info)
+            model = accelerate(load_model(directory, info, device), device)
+            return cls(TorchBackend(model, pad_id), tokenizer, info)
         return cls(OnnxBackend(directory / "onnx" / ONNX_FILES[backend], pad_id), tokenizer, info)
 
     def predict(self, texts: list[str], domain: str | None = None) -> list[Prediction]:

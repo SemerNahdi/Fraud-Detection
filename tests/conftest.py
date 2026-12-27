@@ -79,7 +79,7 @@ def backbone_dir(tmp_path_factory):
         position_buckets=32,
         norm_rel_ebd="layer_norm",
         share_att_key=True,
-        pos_att_type=["p2k", "k2p"],
+        pos_att_type=["p2c", "c2p"],
         position_biased_input=False,
         max_relative_positions=-1,
         type_vocab_size=0,

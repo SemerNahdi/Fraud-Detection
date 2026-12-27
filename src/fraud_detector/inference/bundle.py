@@ -20,6 +20,7 @@ from safetensors.torch import load_file, save_file
 from ..config import DOMAINS, SHARED, ModelConfig
 from ..errors import BundleError
 from ..evaluation.calibration import Calibration
+from ..files import recover_directory, swap_directory, write_json
 from ..model import VARIANTS, MultiDomainFraudModel, load_backbone, load_tokenizer
 
 _FORMAT = 2  # 2: mean pooling
@@ -62,13 +63,12 @@ def save_bundle(directory: Path, model: MultiDomainFraudModel, tokenizer, info: 
         },
         "data_fingerprint": info.data_fingerprint,
     }
-    (staging / "bundle.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    if directory.exists():
-        shutil.rmtree(directory)
-    staging.rename(directory)
+    write_json(staging / "bundle.json", payload)
+    swap_directory(staging, directory)
 
 
 def load_info(directory: Path) -> BundleInfo:
+    recover_directory(directory)
     path = directory / "bundle.json"
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))

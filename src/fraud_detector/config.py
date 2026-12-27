@@ -6,6 +6,8 @@ keys are rejected so a typo cannot silently fall back to a default.
 
 import hashlib
 import json
+import re
+from collections.abc import Sequence
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, Literal
@@ -54,7 +56,10 @@ class PathsConfig(_Section):
 class DataConfig(_Section):
     dataset_repo: str = "redasers/difraud"
     dataset_revision: str = "f8fa04aff083aa22c6878d005b4655e34a4cbd85"
-    split_strategy: Literal["group", "official"] = "group"
+    # group: our own split, copies kept together. official: the publisher's test set, minus training
+    # rows that copy it. published: exactly as released, copies included; only for comparison with
+    # published results, because its test scores are inflated.
+    split_strategy: Literal["group", "official", "published"] = "group"
     validation_fraction: float = Field(0.1, gt=0, lt=0.5)
     test_fraction: float = Field(0.1, gt=0, lt=0.5)
     near_duplicate_threshold: float = Field(0.8, gt=0.5, le=1.0)
@@ -103,11 +108,19 @@ class TrainConfig(_Section):
     # Rows per optimizer step.
     batch_size: int = Field(16, gt=0)
     # Padded tokens per forward pass; this is what bounds GPU memory. A batch over the budget is
-    # split and its gradients accumulated, so changing it affects speed and memory, not learning.
-    max_batch_tokens: int = Field(4096, ge=512)
-    eval_batch_tokens: int = Field(16384, ge=512)
+    # split and its gradients accumulated, so changing it affects speed and memory, not learning,
+    # and is allowed in the middle of a run. Out-of-memory errors split batches automatically.
+    # None: chosen for the device, see hardware.py.
+    max_batch_tokens: int | None = Field(None, ge=512)
+    eval_batch_tokens: int | None = Field(None, ge=512)
     weight_decay: float = Field(0.05, ge=0)
     max_grad_norm: float = Field(1.0, gt=0)
+    # auto: the GPU if there is one. A run that started on a GPU never moves to the CPU by itself.
+    device: Literal["auto", "cuda", "cpu"] = "auto"
+    # CPU threads of one training. None: all physical cores, or its share of them.
+    threads: int | None = Field(None, gt=0)
+    # The most training time a power cut can cost. Saving takes well under a second.
+    checkpoint_minutes: float = Field(1.0, ge=0)
     precision: Literal["auto", "bf16", "fp16", "fp32"] = "auto"
     deterministic: bool = True
     # None: 0 on CPU or Windows, otherwise up to 4. Rows are pre-tokenized, so workers only collate.
@@ -134,12 +147,44 @@ class ServeConfig(_Section):
     cors_origins: tuple[str, ...] = ("http://localhost:3000",)
 
 
+class ExperimentConfig(_Section):
+    """Every combination of split, variant and seed is trained and scored on its own."""
+
+    directory: Path = Path("runs/experiment")
+    seeds: tuple[int, ...] = Field((1, 2, 3), min_length=1)
+    splits: tuple[Literal["group", "official", "published"], ...] = Field(
+        ("published", "official"), min_length=1
+    )
+    # Name -> ``key.path=value`` changes to this configuration. The first is the reference.
+    variants: dict[str, tuple[str, ...]] = {"stacked": ()}
+    bootstrap_draws: int = Field(2000, ge=100)
+    # Trainings at the same time. None: one per GPU; on a CPU, whatever a short benchmark finds
+    # to be fastest within the available memory.
+    parallel_runs: int | None = Field(None, gt=0)
+
+    @model_validator(mode="after")
+    def _check(self):
+        for name, values in (("seeds", self.seeds), ("splits", self.splits)):
+            if len(set(values)) != len(values):
+                raise ValueError(f"experiment.{name} contains duplicates")
+        for name, overrides in self.variants.items():
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,40}", name) or name == "baseline":
+                raise ValueError(f"'{name}' cannot be used as a variant name")
+            for item in overrides:
+                key = item.partition("=")[0].strip()
+                allowed = key.startswith(("model.", "train.", "data.max_length."))
+                if not allowed or key == "train.seed":
+                    raise ValueError(f"Variant '{name}' cannot change '{key}'")
+        return self
+
+
 class Config(_Section):
     paths: PathsConfig = PathsConfig()
     data: DataConfig = DataConfig()
     model: ModelConfig = ModelConfig()
     train: TrainConfig = TrainConfig()
     serve: ServeConfig = ServeConfig()
+    experiment: ExperimentConfig = ExperimentConfig()
 
 
 def fingerprint(value: Any) -> str:
@@ -174,7 +219,16 @@ def load_config(path: Path | None = None, overrides: list[str] | None = None) ->
             raise ConfigError(f"Cannot read config {path}: {exc}") from exc
         if not isinstance(user, dict):
             raise ConfigError(f"Config {path} must be a mapping")
-    for item in overrides or []:
+    return _build(Config().model_dump(), user, overrides or [])
+
+
+def with_overrides(cfg: Config, overrides: Sequence[str]) -> Config:
+    """A copy of ``cfg`` with ``key.path=value`` changes, validated again."""
+    return _build(cfg.model_dump(), {}, overrides)
+
+
+def _build(base: dict, user: dict, overrides: Sequence[str]) -> Config:
+    for item in overrides:
         key, sep, raw = item.partition("=")
         if not sep:
             raise ConfigError(f"Override '{item}' must look like key.path=value")
@@ -183,6 +237,6 @@ def load_config(path: Path | None = None, overrides: list[str] | None = None) ->
         except yaml.YAMLError as exc:
             raise ConfigError(f"Override '{item}' is not valid YAML: {exc}") from exc
     try:
-        return Config.model_validate(_merge(Config().model_dump(), user))
+        return Config.model_validate(_merge(base, user))
     except ValidationError as exc:
         raise ConfigError(f"Invalid configuration:\n{exc}") from exc

@@ -31,6 +31,7 @@ _HANDLE = re.compile(r"(?<![\w@])@\w{2,30}")
 # Zero-width and bidi characters used to break up trigger words, and unpaired surrogates.
 _INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad\ud800-\udfff]")
 _SPACE = re.compile(r"\s+")
+_ENCODE_CHUNK = 1000
 
 
 def clean_text(text: str) -> str:
@@ -54,16 +55,24 @@ def encode(tokenizer, texts: list[str], max_lengths: list[int]) -> list[np.ndarr
     Documents over budget keep their beginning and end, where scams put the hook and the
     call to action.
     """
-    if not texts:
-        return []
-    raw = tokenizer(texts, add_special_tokens=False, truncation=False, verbose=False)["input_ids"]
     encoded = []
-    for ids, limit in zip(raw, max_lengths, strict=True):
-        budget = limit - 2
-        if len(ids) > budget:
-            head = int(budget * _HEAD_FRACTION)
-            ids = ids[:head] + ids[len(ids) - (budget - head) :]
-        encoded.append(
-            np.asarray([tokenizer.cls_token_id, *ids, tokenizer.sep_token_id], dtype=np.int32)
-        )
+    # In chunks: the tokenizer's own results take 3 GB for the whole training set.
+    for start in range(0, len(texts), _ENCODE_CHUNK):
+        raw = tokenizer(
+            texts[start : start + _ENCODE_CHUNK],
+            add_special_tokens=False,
+            truncation=False,
+            return_attention_mask=False,
+            return_token_type_ids=False,
+            verbose=False,
+        )["input_ids"]
+        limits = max_lengths[start : start + _ENCODE_CHUNK]
+        for ids, limit in zip(raw, limits, strict=True):
+            budget = limit - 2
+            if len(ids) > budget:
+                head = int(budget * _HEAD_FRACTION)
+                ids = ids[:head] + ids[len(ids) - (budget - head) :]
+            encoded.append(
+                np.asarray([tokenizer.cls_token_id, *ids, tokenizer.sep_token_id], dtype=np.int32)
+            )
     return encoded
