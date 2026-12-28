@@ -13,7 +13,7 @@ from ..data.prepare import load_prepared
 from ..errors import DataError
 from ..evaluation.calibration import Calibration, fit_calibration, margin
 from ..evaluation.metrics import average_precision
-from ..evaluation.scoring import TestScores, collect_logits, score_test, test_report
+from ..evaluation.scoring import HeldOutScores, collect_logits, score_test, test_report
 from ..fast import accelerate
 from ..files import exclusive_lock, write_json
 from ..hardware import pick_device, use_all_cores, with_batch_tokens
@@ -170,7 +170,7 @@ def evaluate(cfg: Config) -> dict:
     return evaluate_bundle(cfg)[0]
 
 
-def evaluate_bundle(cfg: Config) -> tuple[dict, TestScores, BundleInfo]:
+def evaluate_bundle(cfg: Config) -> tuple[dict, HeldOutScores, BundleInfo]:
     """The test report, and the per-row scores and calibration behind it."""
     rows, data_fingerprint = load_prepared(cfg.paths.processed_dir)
     info = load_info(cfg.paths.bundle_dir)
@@ -186,7 +186,7 @@ def evaluate_bundle(cfg: Config) -> tuple[dict, TestScores, BundleInfo]:
     model = accelerate(load_model(cfg.paths.bundle_dir, info, device), device)
     test = EncodedDataset(rows["test"], tokenizer, info.max_length)
     scores = score_test(model, test, cfg.train.eval_batch_tokens, tokenizer.pad_token_id)
-    report = test_report(scores, test.labels, test.domain_ids, info.calibration)
+    report = test_report(scores, test.labels, info.calibration)
     path = cfg.paths.bundle_dir / "test_metrics.json"
     write_json(path, report)
     log.info("test_report_saved", path=path)

@@ -40,11 +40,7 @@ def save_bundle(directory: Path, model: MultiDomainFraudModel, tokenizer, info: 
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True)
     model.encoder.save_pretrained(staging / "adapters", selected_adapters=list(VARIANTS))
-    heads = {
-        k: v.contiguous().cpu()
-        for k, v in model.state_dict().items()
-        if k.startswith(("fraud_heads.", "domain_head."))
-    }
+    heads = {k: v.contiguous().cpu() for k, v in model.head_state().items()}
     save_file(heads, staging / "heads.safetensors")
     tokenizer.save_pretrained(staging / "tokenizer")
     # Pin the exact backbone commit the adapters were trained against.
@@ -106,8 +102,7 @@ def load_model(directory: Path, info: BundleInfo, device: torch.device) -> Multi
             encoder.load_adapter(directory / "adapters" / domain, adapter_name=domain)
         model = MultiDomainFraudModel(encoder, info.model.head_dropout)
         heads = load_file(directory / "heads.safetensors")
-        expected = {k for k in model.state_dict() if k.startswith(("fraud_heads.", "domain_head."))}
-        if set(heads) != expected:
+        if set(heads) != set(model.head_state()):
             raise ValueError("classifier heads do not match this version")
         model.load_state_dict(heads, strict=False)
     except Exception as exc:  # peft, safetensors and the filesystem all raise their own types

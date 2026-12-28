@@ -22,8 +22,6 @@ class Example:
     label: int
     domain: str
     source_split: str
-    # Optional real-world entity (sender, speaker, thread). Rows sharing one never straddle splits.
-    entity: str | None = None
 
 
 def download_raw(cfg: DataConfig, raw_dir: Path) -> None:
@@ -58,9 +56,13 @@ def download_raw(cfg: DataConfig, raw_dir: Path) -> None:
     log.info("downloaded", repo=cfg.dataset_repo, revision=cfg.dataset_revision, path=raw_dir)
 
 
+def raw_files(raw_dir: Path) -> list[tuple[Path, str, str]]:
+    """Every file of the dataset, with its domain and split."""
+    return [(raw_dir / d / f"{s}.jsonl", d, s) for d in DOMAINS for s in SPLITS]
+
+
 def _missing(raw_dir: Path) -> list[str]:
-    paths = [raw_dir / d / f"{s}.jsonl" for d in DOMAINS for s in SPLITS]
-    return [str(path) for path in paths if not path.is_file()]
+    return [str(path) for path, _, _ in raw_files(raw_dir) if not path.is_file()]
 
 
 def ensure_raw(cfg: DataConfig, raw_dir: Path) -> None:
@@ -73,12 +75,12 @@ def _parse(line: str, domain: str, split: str) -> Example:
     row = json.loads(line)
     if not isinstance(row, dict):
         raise ValueError("row is not a JSON object")
-    text, label, entity = row.get("text"), row.get("label"), row.get("group_id")
+    text, label = row.get("text"), row.get("label")
     if not isinstance(text, str):
         raise ValueError("'text' must be a string")
     if type(label) is not int or label not in (0, 1):
         raise ValueError(f"'label' must be 0 or 1, got {label!r}")
-    return Example(text, label, domain, split, None if entity is None else str(entity))
+    return Example(text, label, domain, split)
 
 
 def _read_file(path: Path, domain: str, split: str) -> Iterator[Example]:
@@ -100,9 +102,8 @@ def load_raw(raw_dir: Path) -> list[Example]:
     """Load every domain. A missing file is an error: skipping it would shift the task."""
     if (raw_dir / _UNFINISHED).exists():
         raise DataError(f"The download into {raw_dir} did not finish; run `download` again")
-    files = [(raw_dir / d / f"{s}.jsonl", d, s) for d in DOMAINS for s in SPLITS]
     if missing := _missing(raw_dir):
         raise DataError("Missing raw files (run `download` first):\n" + "\n".join(missing))
-    examples = [ex for path, d, s in files for ex in _read_file(path, d, s)]
+    examples = [ex for path, d, s in raw_files(raw_dir) for ex in _read_file(path, d, s)]
     log.info("raw_loaded", rows=len(examples), domains=len(DOMAINS))
     return examples

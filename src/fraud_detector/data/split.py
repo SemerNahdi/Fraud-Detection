@@ -1,8 +1,7 @@
 """Group rows that are copies of each other, then split without separating a group.
 
 DIFrauD has no sender, speaker or thread column, so a group is "the same message up to
-digits, links, punctuation and small edits". Raw rows that carry a ``group_id`` are also
-grouped by it.
+digits, links, punctuation and small edits".
 """
 
 import hashlib
@@ -75,12 +74,9 @@ def assign_groups(examples: list[Example], clean: list[str], threshold: float) -
     groups = _UnionFind(len(examples))
 
     first_row: dict[str, int] = {}
-    entity_row: dict[tuple[str, str], int] = {}
-    for i, (example, text) in enumerate(zip(examples, clean, strict=True)):
+    for i, text in enumerate(clean):
         # Messages with no letters or digits left fall back to their exact text.
         groups.union(i, first_row.setdefault(template_key(text) or text, i))
-        if example.entity is not None:
-            groups.union(i, entity_row.setdefault((example.domain, example.entity), i))
 
     keys = list(first_row)
     signatures, index = _minhash(keys)

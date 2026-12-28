@@ -3,7 +3,7 @@
 import numpy as np
 from sklearn.metrics import average_precision_score, roc_auc_score
 
-from ..config import DOMAINS, Label
+from ..config import DOMAINS
 
 
 def fraud_scores(tp: int, fp: int, fn: int) -> dict[str, float]:
@@ -28,7 +28,7 @@ def average_precision(labels: np.ndarray, probs: np.ndarray) -> float:
 
 
 def binary_report(labels: np.ndarray, probs: np.ndarray, predictions: np.ndarray) -> dict:
-    fraud, flagged = labels == Label.FRAUD, predictions == Label.FRAUD
+    fraud, flagged = labels == 1, predictions == 1
     tp, fp = int((fraud & flagged).sum()), int((~fraud & flagged).sum())
     fn, tn = int((fraud & ~flagged).sum()), int((~fraud & ~flagged).sum())
     scores = fraud_scores(tp, fp, fn)

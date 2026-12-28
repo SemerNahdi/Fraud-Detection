@@ -5,13 +5,19 @@ import errno
 import json
 import sys
 from pathlib import Path
+from typing import get_args
 
-from .config import DOMAINS, Config, load_config
+from .config import DOMAINS, BackendName, Config, load_config
 from .errors import FraudDetectorError, RunsFailedError, TemporaryError
 from .logs import configure_logging
-from .supervisor import EXIT_PERMANENT, EXIT_STOPPED, EXIT_TEMPORARY, follow_parent, supervise
-
-_BACKENDS = ("torch", "onnx", "onnx-int8")
+from .supervisor import (
+    EXIT_PERMANENT,
+    EXIT_STOPPED,
+    EXIT_TEMPORARY,
+    STALL_MINUTES,
+    follow_parent,
+    supervise,
+)
 
 
 def _print(value) -> None:
@@ -66,7 +72,7 @@ def _experiment(cfg: Config, args) -> None:
     if args.only:
         run_one(cfg, args.only)
         return
-    print(run_experiment(cfg, baseline_only=args.baseline_only))
+    print(run_experiment(cfg, args.baseline_only, stall_minutes=args.stall_minutes))
 
 
 def _run(cfg: Config, args) -> int:
@@ -76,9 +82,11 @@ def _run(cfg: Config, args) -> int:
         options += ["--config", str(args.config)]
     for item in args.overrides or []:
         options += ["--set", item]
-    experiment = args.what == "experiment"
-    directory = cfg.experiment.directory if experiment else cfg.paths.checkpoint_dir
-    return supervise([*options, args.what], directory, args.stall_minutes)
+    if args.what == "train":
+        return supervise([*options, "train"], cfg.paths.checkpoint_dir, args.stall_minutes)
+    # An experiment watches its parallel trainings itself, so it needs the limit too.
+    command = [*options, "experiment", "--stall-minutes", str(args.stall_minutes)]
+    return supervise(command, cfg.experiment.directory, args.stall_minutes)
 
 
 def _export(cfg: Config, args) -> None:
@@ -91,21 +99,8 @@ def _predict(cfg: Config, args) -> None:
     from .inference.predictor import FraudPredictor
 
     texts = args.text or [sys.stdin.read()]
-    predictor = FraudPredictor.from_bundle(cfg.paths.bundle_dir, args.backend)
+    predictor = FraudPredictor.from_bundle(cfg.paths.bundle_dir, args.backend, cfg.train.device)
     _print([p.to_dict() for p in predictor.predict(texts, args.domain)])
-
-
-def _serve(cfg: Config, args) -> None:
-    try:
-        import uvicorn
-
-        from .inference.api import create_app
-    except ImportError as exc:
-        raise FraudDetectorError("Serving needs: pip install -e .[serve]") from exc
-    from .inference.predictor import FraudPredictor
-
-    predictor = FraudPredictor.from_bundle(cfg.paths.bundle_dir, args.backend)
-    uvicorn.run(create_app(predictor, cfg.serve), host=cfg.serve.host, port=cfg.serve.port)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -126,6 +121,14 @@ def build_parser() -> argparse.ArgumentParser:
         command.set_defaults(run=run)
         return command
 
+    def add_stall_minutes(command: argparse.ArgumentParser, what: str) -> None:
+        command.add_argument(
+            "--stall-minutes",
+            type=float,
+            default=STALL_MINUTES,
+            help=f"restart {what} when nothing has advanced for this long (default: %(default)s)",
+        )
+
     add("download", _download, "fetch the pinned DIFrauD revision")
     add("prepare", _prepare, "validate, clean, deduplicate and split the raw data")
     add("baseline", _baseline, "score a word-count baseline on the same splits")
@@ -139,24 +142,18 @@ def build_parser() -> argparse.ArgumentParser:
     experiment.add_argument(
         "--baseline-only", action="store_true", help="skip the transformer; needs no GPU"
     )
+    add_stall_minutes(experiment, "a parallel training")
     # One training of a running experiment, which starts it for itself.
     experiment.add_argument("--only", metavar="SPLIT/VARIANT/seed-N", help=argparse.SUPPRESS)
     run = add("run", _run, "run a long command unattended: restart it after crashes and hangs")
     run.add_argument("what", nargs="?", choices=("experiment", "train"), default="experiment")
-    run.add_argument(
-        "--stall-minutes",
-        type=float,
-        default=30,
-        help="restart when nothing has advanced for this long (default: 30)",
-    )
+    add_stall_minutes(run, "it")
     export = add("export", _export, "write ONNX and int8 ONNX, checked against PyTorch")
     export.add_argument("--no-quantize", action="store_true")
     predict = add("predict", _predict, "score texts from arguments or stdin")
     predict.add_argument("text", nargs="*")
     predict.add_argument("--domain", choices=DOMAINS)
-    predict.add_argument("--backend", choices=_BACKENDS, default="torch")
-    serve = add("serve", _serve, "run the HTTP API")
-    serve.add_argument("--backend", choices=_BACKENDS, default="torch")
+    predict.add_argument("--backend", choices=get_args(BackendName), default="torch")
     return parser
 
 

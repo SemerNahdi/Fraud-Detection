@@ -8,6 +8,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from ..config import DOMAIN_TO_ID, Config
+from .prepare import labels_and_domains
 from .preprocess import encode
 
 _PAD_MULTIPLE = 8
@@ -39,8 +40,7 @@ class EncodedDataset(Dataset):
         limits = [max_length[r["domain"]] for r in rows]
         self.input_ids = encode(tokenizer, [r["text"] for r in rows], limits)
         self.lengths = np.array([len(ids) for ids in self.input_ids], dtype=np.int64)
-        self.labels = np.array([r["label"] for r in rows], dtype=np.int64)
-        self.domain_ids = np.array([DOMAIN_TO_ID[r["domain"]] for r in rows], dtype=np.int64)
+        self.labels, self.domain_ids = labels_and_domains(rows)
         self.weights = np.array(
             [weights[(r["domain"], r["label"])] if weights else 1.0 for r in rows],
             dtype=np.float32,

@@ -4,8 +4,8 @@ import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.svm import LinearSVC
 
-from ..config import DOMAIN_TO_ID, DOMAINS, Config
-from ..data.prepare import load_prepared
+from ..config import DOMAINS, Config
+from ..data.prepare import labels_and_domains, load_prepared
 from ..files import write_json
 from ..logs import EventLogger
 from .calibration import Calibration, fit_calibration
@@ -44,8 +44,7 @@ def baseline(cfg: Config) -> dict:
     """Calibrate and score the word-count model exactly like the real one."""
     rows, _ = load_prepared(cfg.paths.processed_dir)
     margins, calibration = fit_baseline(rows)
-    labels = np.array([r["label"] for r in rows["test"]])
-    domain_ids = np.array([DOMAIN_TO_ID[r["domain"]] for r in rows["test"]])
+    labels, domain_ids = labels_and_domains(rows["test"])
     report = multi_domain_report(labels, *decide(margins, domain_ids, calibration), domain_ids)
     path = cfg.paths.processed_dir / "baseline_metrics.json"
     write_json(path, report)

@@ -59,18 +59,17 @@ def collect_logits(
 
 
 @dataclass(frozen=True)
-class TestScores:
+class HeldOutScores:
     """Raw scores for every test row, for the shared model and the row's own domain adapter."""
-
-    __test__ = False  # not a pytest class
 
     margins: dict[str, np.ndarray]  # "shared" | "domain"
     routed: np.ndarray  # did the domain classifier find the true domain?
+    domain_ids: np.ndarray  # the true domain
 
 
 def score_test(
     model: MultiDomainFraudModel, dataset: EncodedDataset, max_tokens: int, pad_id: int
-) -> TestScores:
+) -> HeldOutScores:
     everything = np.arange(len(dataset))
     shared_logits, domain_logits = collect_logits(
         model, SHARED, dataset, everything, max_tokens, pad_id
@@ -80,21 +79,19 @@ def score_test(
         rows = dataset.domain_indices(domain)
         adapter_logits[rows], _ = collect_logits(model, domain, dataset, rows, max_tokens, pad_id)
     margins = {"shared": margin(shared_logits), "domain": margin(adapter_logits)}
-    return TestScores(margins, domain_logits.argmax(axis=1) == dataset.domain_ids)
+    routed = domain_logits.argmax(axis=1) == dataset.domain_ids
+    return HeldOutScores(margins, routed, dataset.domain_ids)
 
 
 def test_report(
-    scores: TestScores,
-    labels: np.ndarray,
-    domain_ids: np.ndarray,
-    calibrations: dict[str, dict[str, Calibration]],
+    scores: HeldOutScores, labels: np.ndarray, calibrations: dict[str, dict[str, Calibration]]
 ) -> dict:
     """Compare the shared model with the domain adapters, raw and calibrated.
 
     Every row is scored with its true domain; ``routing`` reports separately how often the
     domain classifier would have found that domain itself.
     """
-    report = {}
+    report, domain_ids = {}, scores.domain_ids
     raw = {d: Calibration() for d in DOMAINS}
     for kind, margins in scores.margins.items():
         report[kind] = {

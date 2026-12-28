@@ -8,7 +8,6 @@ import hashlib
 import json
 import re
 from collections.abc import Sequence
-from enum import IntEnum
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,12 +15,6 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .errors import ConfigError
-
-
-class Label(IntEnum):
-    LEGITIMATE = 0
-    FRAUD = 1
-
 
 # Order defines the domain classifier's output index. Append only: reordering breaks saved models.
 DOMAINS: tuple[str, ...] = (
@@ -40,6 +33,13 @@ SPLITS: tuple[str, ...] = ("train", "validation", "test")
 SHARED = "shared"
 
 
+# group: our own split, copies kept together. official: the publisher's test set, minus training
+# rows that copy it. published: exactly as released, copies included; only for comparison with
+# published results, because its test scores are inflated.
+SplitStrategy = Literal["group", "official", "published"]
+BackendName = Literal["torch", "onnx", "onnx-int8"]
+
+
 class _Section(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -56,10 +56,7 @@ class PathsConfig(_Section):
 class DataConfig(_Section):
     dataset_repo: str = "redasers/difraud"
     dataset_revision: str = "f8fa04aff083aa22c6878d005b4655e34a4cbd85"
-    # group: our own split, copies kept together. official: the publisher's test set, minus training
-    # rows that copy it. published: exactly as released, copies included; only for comparison with
-    # published results, because its test scores are inflated.
-    split_strategy: Literal["group", "official", "published"] = "group"
+    split_strategy: SplitStrategy = "group"
     validation_fraction: float = Field(0.1, gt=0, lt=0.5)
     test_fraction: float = Field(0.1, gt=0, lt=0.5)
     near_duplicate_threshold: float = Field(0.8, gt=0.5, le=1.0)
@@ -139,22 +136,12 @@ class TrainConfig(_Section):
     )
 
 
-class ServeConfig(_Section):
-    host: str = "127.0.0.1"
-    port: int = Field(8000, gt=0, lt=65536)
-    max_texts: int = Field(32, gt=0)
-    max_chars: int = Field(100_000, gt=0)
-    cors_origins: tuple[str, ...] = ("http://localhost:3000",)
-
-
 class ExperimentConfig(_Section):
     """Every combination of split, variant and seed is trained and scored on its own."""
 
     directory: Path = Path("runs/experiment")
     seeds: tuple[int, ...] = Field((1, 2, 3), min_length=1)
-    splits: tuple[Literal["group", "official", "published"], ...] = Field(
-        ("published", "official"), min_length=1
-    )
+    splits: tuple[SplitStrategy, ...] = Field(("published", "official"), min_length=1)
     # Name -> ``key.path=value`` changes to this configuration. The first is the reference.
     variants: dict[str, tuple[str, ...]] = {"stacked": ()}
     bootstrap_draws: int = Field(2000, ge=100)
@@ -183,7 +170,6 @@ class Config(_Section):
     data: DataConfig = DataConfig()
     model: ModelConfig = ModelConfig()
     train: TrainConfig = TrainConfig()
-    serve: ServeConfig = ServeConfig()
     experiment: ExperimentConfig = ExperimentConfig()
 
 

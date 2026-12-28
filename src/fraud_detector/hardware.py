@@ -78,6 +78,15 @@ def pick_device(requested: str = "auto") -> torch.device:
     return torch.device("cpu")
 
 
+def refuse_lost_gpu(started_on: str | None, device: str, requested: str) -> None:
+    """Stop if work that began on a GPU comes back without it, instead of crawling on the CPU."""
+    if started_on == "cuda" and device != "cuda" and requested == "auto":
+        raise TemporaryError(
+            "This run was using a GPU, but none is available now. Check the driver with "
+            "nvidia-smi. To continue on the CPU anyway, set train.device=cpu."
+        )
+
+
 def cpu_has_bf16() -> bool:
     """Whether the CPU computes in bf16 itself. Emulating it is far slower than fp32."""
     checks = ("_is_avx512_bf16_supported", "_is_amx_tile_supported")

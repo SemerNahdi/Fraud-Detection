@@ -1,25 +1,25 @@
 """Domain routing, scoring and calibrated decisions over a PyTorch or ONNX backend."""
 
-import threading
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Protocol
 
 import numpy as np
 import torch
 
-from ..config import DOMAINS, SHARED
+from ..config import DOMAINS, SHARED, BackendName
 from ..data.dataset import pad
 from ..data.preprocess import clean_text, encode
 from ..errors import BundleError, InputError
 from ..evaluation.calibration import margin
 from ..fast import accelerate
+from ..hardware import pick_device
 from ..model import VARIANTS, MultiDomainFraudModel
 from .bundle import BundleInfo, load_bundle_tokenizer, load_info, load_model
 
-BackendName = Literal["torch", "onnx", "onnx-int8"]
 ONNX_FILES = {"onnx": "model.onnx", "onnx-int8": "model.int8.onnx"}
+_BATCH_SIZE = 32
 
 
 @dataclass(frozen=True)
@@ -43,15 +43,12 @@ class TorchBackend:
     def __init__(self, model: MultiDomainFraudModel, pad_id: int):
         self.model, self.pad_id = model, pad_id
         self.device = next(model.parameters()).device
-        # Switching adapters mutates the model, so concurrent requests must take turns.
-        self._lock = threading.Lock()
 
     @torch.inference_mode()
     def logits(self, variant: str, ids: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
         inputs = {k: v.to(self.device) for k, v in pad(ids, self.pad_id).items()}
-        with self._lock:
-            self.model.activate(variant)
-            output = self.model(**inputs)
+        self.model.activate(variant)
+        output = self.model(**inputs)
         return output.fraud_logits.cpu().numpy(), output.domain_logits.cpu().numpy()
 
 
@@ -76,18 +73,20 @@ class OnnxBackend:
 
 
 class FraudPredictor:
-    def __init__(self, backend: Backend, tokenizer, info: BundleInfo, batch_size: int = 32):
+    def __init__(self, backend: Backend, tokenizer, info: BundleInfo):
         self.backend, self.tokenizer, self.info = backend, tokenizer, info
-        self.batch_size = batch_size
 
     @classmethod
-    def from_bundle(cls, directory: Path, backend: BackendName = "torch") -> "FraudPredictor":
+    def from_bundle(
+        cls, directory: Path, backend: BackendName = "torch", device: str = "auto"
+    ) -> "FraudPredictor":
+        """``device`` is for the torch backend and means the same as ``train.device``."""
         info = load_info(directory)
         tokenizer = load_bundle_tokenizer(directory)
         pad_id = tokenizer.pad_token_id
         if backend == "torch":
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            model = accelerate(load_model(directory, info, device), device)
+            chosen = pick_device(device)
+            model = accelerate(load_model(directory, info, chosen), chosen)
             return cls(TorchBackend(model, pad_id), tokenizer, info)
         return cls(OnnxBackend(directory / "onnx" / ONNX_FILES[backend], pad_id), tokenizer, info)
 
@@ -133,7 +132,7 @@ class FraudPredictor:
         order = np.argsort([len(row) for row in ids], kind="stable")
         fraud = np.empty((len(ids), 2), dtype=np.float32)
         domain = np.empty((len(ids), len(DOMAINS)), dtype=np.float32)
-        for start in range(0, len(ids), self.batch_size):
-            rows = order[start : start + self.batch_size]
+        for start in range(0, len(ids), _BATCH_SIZE):
+            rows = order[start : start + _BATCH_SIZE]
             fraud[rows], domain[rows] = self.backend.logits(variant, [ids[i] for i in rows])
         return fraud, domain

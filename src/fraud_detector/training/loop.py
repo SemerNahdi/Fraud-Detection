@@ -4,14 +4,13 @@ import math
 import os
 import time
 from collections.abc import Callable
-from contextlib import nullcontext
 from pathlib import Path
 
 import torch
 
 from ..config import SHARED, Config, StageConfig
 from ..errors import TemporaryError, TrainingError, is_out_of_memory
-from ..hardware import cpu_has_bf16, usable_cores
+from ..hardware import cpu_has_bf16, refuse_lost_gpu, usable_cores
 from ..logs import EventLogger, heartbeat
 from ..model import MultiDomainFraudModel
 from ..seeding import restore_rng_state, rng_state, seed_everything
@@ -46,10 +45,6 @@ def pick_dtype(precision: str, device: torch.device) -> torch.dtype | None:
     if precision == "auto":
         precision = "bf16" if native_bf16 else "fp16"
     return {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": None}[precision]
-
-
-def autocast(device: torch.device, dtype: torch.dtype | None):
-    return nullcontext() if dtype is None else torch.autocast(device.type, dtype=dtype)
 
 
 def warmup_cosine(warmup: int, total: int) -> Callable[[int], float]:
@@ -134,11 +129,7 @@ def train_stage(
     best_weights = None
     checkpoint = load_checkpoint(path, settings, upstream)
     if checkpoint:
-        if checkpoint["device"] == "cuda" and device.type != "cuda" and cfg.train.device == "auto":
-            raise TemporaryError(
-                "This run was using a GPU, but none is available now. Check the driver with "
-                "nvidia-smi. To continue on the CPU anyway, set train.device=cpu."
-            )
+        refuse_lost_gpu(checkpoint["device"], device.type, cfg.train.device)
         progress, best_weights = checkpoint["progress"], checkpoint["best"]
         model.load_variant_state(variant, checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
@@ -210,7 +201,7 @@ def train_stage(
         total = torch.zeros((), device=device)
         for part in passes:
             part = {k: v.to(device, non_blocking=True) for k, v in part.items()}
-            with autocast(device, dtype):
+            with torch.autocast(device.type, dtype=dtype, enabled=dtype is not None):
                 output = model(part["input_ids"], part["attention_mask"])
             loss = multitask_loss(output, part, cfg.train.focal_gamma, domain_weight)
             loss = loss * len(part["labels"]) / rows

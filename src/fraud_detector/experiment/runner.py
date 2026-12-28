@@ -20,9 +20,14 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from ..config import DOMAIN_TO_ID, Config, fingerprint, with_overrides
+from ..config import Config, fingerprint, with_overrides
 from ..data.ingest import ensure_raw
-from ..data.prepare import load_prepared, prepare_if_needed, seen_in_training
+from ..data.prepare import (
+    labels_and_domains,
+    load_prepared,
+    prepare_if_needed,
+    seen_in_training,
+)
 from ..errors import (
     ConfigError,
     DataError,
@@ -36,29 +41,32 @@ from ..evaluation.bootstrap import SystemOutput
 from ..evaluation.calibration import Calibration
 from ..evaluation.scoring import decide
 from ..files import exclusive_lock, read_json, set_aside, write_durable, write_json
-from ..hardware import make_plan, pick_device, release_memory
+from ..hardware import make_plan, pick_device, refuse_lost_gpu, release_memory
 from ..logs import EventLogger
 from ..model import load_backbone, load_tokenizer
+from ..supervisor import STALL_MINUTES
 from ..training.pipeline import evaluate_bundle, settings_fingerprint, train
-from .parallel import train_in_parallel
+from .parallel import LOCK_NAME, train_in_parallel
 from .report import SplitResults, write_report
 
 log = EventLogger("experiment")
 _MIN_FREE_BYTES = 2 * 1024**3
 
 
-def run_experiment(cfg: Config, baseline_only: bool = False) -> Path:
+def run_experiment(
+    cfg: Config, baseline_only: bool = False, stall_minutes: float = STALL_MINUTES
+) -> Path:
     """Run what is missing and return the path of the results table.
 
     A failed run is logged and skipped, so one crash does not waste a long unattended job; the
     command still ends with an error. Start it again to retry only the failed runs.
     """
     root = cfg.experiment.directory
-    with exclusive_lock(root / "experiment.lock"):
-        return _run_all(cfg, root, baseline_only)
+    with exclusive_lock(root / LOCK_NAME):
+        return _run_all(cfg, root, baseline_only, stall_minutes)
 
 
-def _run_all(cfg: Config, root: Path, baseline_only: bool) -> Path:
+def _run_all(cfg: Config, root: Path, baseline_only: bool, stall_minutes: float) -> Path:
     if not baseline_only:
         _check_device(cfg, root)
     if (free := shutil.disk_usage(root).free) < _MIN_FREE_BYTES:
@@ -90,7 +98,7 @@ def _run_all(cfg: Config, root: Path, baseline_only: bool) -> Path:
     for name in list(todo):
         if (root / name / "predictions.npz").exists():
             _attempt(collect, name)
-    _in_parallel(cfg, root, todo, collect)
+    _in_parallel(cfg, root, todo, collect, stall_minutes)
 
     failed, may_pass_later = [], False
     # One at a time: what is left on a computer that cannot do more, or that crashed above.
@@ -122,7 +130,9 @@ def _attempt(collect: Callable[[str], None], name: str) -> Exception | None:
     return None
 
 
-def _in_parallel(cfg: Config, root: Path, todo: list[str], collect) -> None:
+def _in_parallel(
+    cfg: Config, root: Path, todo: list[str], collect: Callable[[str], None], stall_minutes: float
+) -> None:
     if len(todo) < 2:
         return
     models = [_run_config(cfg, name).model for name in todo]
@@ -138,7 +148,9 @@ def _in_parallel(cfg: Config, root: Path, todo: list[str], collect) -> None:
         return
     settings = root / "settings.json"
     write_json(settings, cfg.model_dump(mode="json"))
-    train_in_parallel(list(todo), root, settings, plan, lambda name: _attempt(collect, name))
+    train_in_parallel(
+        list(todo), root, settings, plan, lambda name: _attempt(collect, name), stall_minutes
+    )
 
 
 def run_one(cfg: Config, name: str) -> None:
@@ -179,15 +191,11 @@ def _report(root: Path, cfg: Config, results: dict[str, SplitResults]) -> None:
 
 
 def _check_device(cfg: Config, root: Path) -> None:
-    """Stop if a GPU experiment comes back without its GPU, instead of crawling on on the CPU."""
+    """Remember the device the experiment uses, and stop if that was a GPU that is gone."""
     path = root / "device.json"
     device = pick_device(cfg.train.device).type
     started_on = (read_json(path) or {}).get("device")
-    if started_on == "cuda" and device == "cpu" and cfg.train.device == "auto":
-        raise TemporaryError(
-            "This experiment was using a GPU, but none is available now. Check the driver with "
-            "nvidia-smi. To continue on the CPU anyway, set train.device=cpu."
-        )
+    refuse_lost_gpu(started_on, device, cfg.train.device)
     if started_on != device:
         write_json(path, {"device": device})
 
@@ -213,9 +221,10 @@ def _prepare_split(cfg: Config, split: str) -> tuple[SplitResults, str]:
     prepare_if_needed(split_cfg)
     rows, data_fingerprint = load_prepared(split_cfg.paths.processed_dir)
     test = rows["test"]
+    labels, domain_ids = labels_and_domains(test)
     results = SplitResults(
-        labels=np.array([r["label"] for r in test]),
-        domain_ids=np.array([DOMAIN_TO_ID[r["domain"]] for r in test]),
+        labels=labels,
+        domain_ids=domain_ids,
         groups=np.array([r["group"] for r in test]),
         copied=seen_in_training(rows),
         keys=[(r["domain"], r["text"]) for r in test],
@@ -250,10 +259,8 @@ def _run(
         started = time.monotonic()
         train(cfg)
         report, scores, info = evaluate_bundle(cfg)
-        rows, _ = load_prepared(cfg.paths.processed_dir)
-        domain_ids = np.array([DOMAIN_TO_ID[r["domain"]] for r in rows["test"]])
         outputs = {
-            kind: _output(margins, domain_ids, info.calibration[kind])
+            kind: _output(margins, scores.domain_ids, info.calibration[kind])
             for kind, margins in scores.margins.items()
         }
         # The predictions mark the run as finished, so they are written last.

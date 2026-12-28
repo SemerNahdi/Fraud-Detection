@@ -10,11 +10,12 @@ import sys
 import time
 from pathlib import Path
 
+import httpx2
 import numpy as np
 import pytest
 import torch
 
-from fraud_detector import fast, files, model, network, supervisor
+from fraud_detector import cli, fast, files, hardware, model, network, supervisor
 from fraud_detector.config import DOMAINS, SHARED, with_overrides
 from fraud_detector.data import ingest
 from fraud_detector.data.prepare import load_prepared, prepare_if_needed
@@ -233,7 +234,7 @@ def test_a_stop_during_an_evaluation_keeps_the_steps_before_it(
     assert_same_weights(reference, cfg)
 
 
-def test_checkpoint_frequency_and_memory_settings_may_change_midway(reference, tmp_path):
+def test_checkpoint_frequency_and_memory_settings_may_change_midway(reference):
     changed = with_overrides(
         reference,
         ["train.max_batch_tokens=512", "train.checkpoint_minutes=9", "train.device=cpu"],
@@ -280,7 +281,8 @@ def test_running_out_of_memory_splits_the_batch(make_config, tmp_path, monkeypat
     pipeline.train(tight)
     a, b = (read_checkpoint(c.paths.checkpoint_dir / SHARED / "last.pt") for c in (plain, tight))
     assert b["progress"]["halvings"] == 2 and max(largest) == 4
-    assert all(torch.allclose(a["model"][k], b["model"][k], atol=1e-5) for k in a["model"])
+    # One step moves a weight by 0.01. Where the gradient is almost zero, Adam magnifies rounding.
+    assert all(torch.allclose(a["model"][k], b["model"][k], atol=1e-4) for k in a["model"])
 
 
 def test_evaluation_survives_running_out_of_memory(reference, monkeypatch):
@@ -352,7 +354,10 @@ def no_waiting(monkeypatch):
     return waits
 
 
-@pytest.mark.parametrize("error", [ConnectionError("gone"), TimeoutError(), ServerError(503)])
+@pytest.mark.parametrize(
+    "error",
+    [ConnectionError("gone"), TimeoutError(), ServerError(503), httpx2.ReadTimeout("slow")],
+)
 def test_connection_problems_are_waited_out(no_waiting, error):
     outcomes = [error, error, "done"]
 
@@ -384,7 +389,8 @@ def test_only_connection_problems_are_retried(no_waiting):
 def test_a_slow_download_does_not_look_hung(monkeypatch):
     beats = []
     monkeypatch.setattr(network, "heartbeat", lambda: beats.append(1))
-    with network._alive(seconds=0.01):
+    monkeypatch.setattr(network, "_BEAT_SECONDS", 0.01)
+    with network._alive():
         time.sleep(0.2)
     assert beats
 
@@ -441,11 +447,10 @@ def test_interrupted_download_is_not_trusted(tmp_path, raw_dir, monkeypatch, no_
 @pytest.fixture
 def fake_child(tmp_path, monkeypatch):
     """Run a script instead of the real program. ``n`` counts its starts."""
-    monkeypatch.setattr(supervisor, "_POLL_SECONDS", 0.05)
-    for name in ("SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"):  # supervise() replaces these
-        if number := getattr(signal, name, None):
-            monkeypatch.setattr(supervisor.signal, "signal", lambda *_: None)
-            assert number
+    monkeypatch.setattr(supervisor, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(supervisor, "_BACKOFF_SECONDS", (0.01,))
+    # supervise() would replace the handlers of the test run itself.
+    monkeypatch.setattr(supervisor.signal, "signal", lambda *_: None)
 
     def run(body, stall_minutes=1.0):
         script = (
@@ -453,11 +458,22 @@ def fake_child(tmp_path, monkeypatch):
             f"d=pathlib.Path({str(tmp_path)!r}); c=d/'starts'\n"
             "n=int(c.read_text())+1 if c.exists() else 1; c.write_text(str(n))\n" + body
         )
-        monkeypatch.setattr(supervisor, "_COMMAND", [sys.executable, "-c", script])
-        code = supervisor.supervise([], tmp_path, stall_minutes, backoff=(0.01,))
+        monkeypatch.setattr(supervisor, "COMMAND", [sys.executable, "-c", script])
+        code = supervisor.supervise([], tmp_path, stall_minutes)
         return code, int((tmp_path / "starts").read_text())
 
     return run
+
+
+def test_only_an_unbroken_silence_counts_as_a_stall(tmp_path):
+    beat = tmp_path / "heartbeat"
+    beat.touch()
+    watch = supervisor.StallWatch(beat, polls=2)
+    assert [watch.stalled() for _ in range(2)] == [False, False]
+    os.utime(beat, (1, 1))
+    assert [watch.stalled() for _ in range(3)] == [False, False, True]
+    beat.unlink()  # a missing file is silence as well
+    assert watch.stalled()
 
 
 def test_supervisor_restarts_after_crashes_and_hard_kills(fake_child, tmp_path):
@@ -523,6 +539,24 @@ def test_outages_are_waited_out_without_limit(fake_child):
     assert fake_child("if n < 12: os._exit(75)") == (0, 12)
 
 
+def test_outages_do_not_count_as_crashes(fake_child):
+    assert fake_child("if n < 9: os._exit(1 if n > 5 else 75)") == (0, 9)
+
+
+def test_the_stall_limit_reaches_the_experiment(tmp_path, monkeypatch):
+    """Its parallel trainings are watched by the experiment, not by the supervisor."""
+    started, received = [], []
+    monkeypatch.setattr(cli, "supervise", lambda arguments, *_: started.append(arguments) or 0)
+    directory = f"experiment.directory={tmp_path.as_posix()}"
+    assert cli.main(["--set", directory, "run", "--stall-minutes", "45"]) == 0
+    monkeypatch.setattr(
+        runner, "run_experiment", lambda *_, **options: received.append(options["stall_minutes"])
+    )
+    monkeypatch.setattr(hardware, "prevent_slowdowns", lambda: None)
+    assert cli.main(started[0]) == 0
+    assert received == [45]
+
+
 # --- everything together -------------------------------------------------------------------
 
 
@@ -542,7 +576,6 @@ def test_repeatedly_killed_experiment_gives_identical_results(make_config, tmp_p
         make_config(
             tmp_path,
             *settings,
-            f"experiment.parallel_runs={parallel}",
             f"experiment.directory={(tmp_path / n).as_posix()}",
         )
         for n in ("calm", "rough")

@@ -11,7 +11,7 @@ adapter and a small extra adapter per domain.
 
 ## Quick start
 
-Run everything from this folder. An NVIDIA GPU is used if there is one, otherwise the CPU; see
+Run everything from this folder, with Python 3.12 or newer. An NVIDIA GPU is used if there is one, otherwise the CPU; see
 [Hardware](#hardware).
 
 ```bash
@@ -24,7 +24,6 @@ python -m fraud_detector.cli train       # all stages -> artifacts/bundle/
 python -m fraud_detector.cli evaluate    # test metrics -> artifacts/bundle/test_metrics.json
 python -m fraud_detector.cli export      # ONNX, checked against PyTorch
 python -m fraud_detector.cli predict "URGENT: verify your account"
-python -m fraud_detector.cli serve       # http://127.0.0.1:8000/docs
 ```
 
 If training is interrupted, run `train` again: it continues from the last checkpoint, at most a minute
@@ -83,7 +82,6 @@ text -> clean -> tokenize -> DeBERTa-v3 (frozen)
 | Topic | Choice |
 |---|---|
 | Splits | Copies of a message (same text up to digits, links, punctuation and small edits) always stay in one split. `data.split_strategy` can select the publisher's split instead; see [Experiments](#experiments). |
-| Entity splits | DIFrauD has no sender or speaker column. If you add a `group_id` field to the raw rows, rows sharing it also stay together. |
 | Imbalance | Class weights balanced within each domain and capped. `train.focal_gamma=2` switches to focal loss. |
 | Long texts | The first 75% and last 25% of the token budget are kept. Budgets are per domain. |
 | Pooling | Mean over the text's tokens. |
@@ -200,24 +198,20 @@ Windows: in Task Scheduler, create a task with the trigger *At startup*, the pro
 
 ## Inference
 
-`predict` and `serve` accept `--backend torch` (default), `onnx` or `onnx-int8`. One ONNX file
+`predict` accepts `--backend torch` (default), `onnx` or `onnx-int8`. One ONNX file
 serves all domains. `onnx-int8` quantizes only the embedding table: about half the size, similar
 speed. `export` refuses an ONNX file that disagrees with PyTorch and drops an int8 file that changes
 more than 2% of decisions.
 
-| Route | Purpose |
-|---|---|
-| `POST /v1/predict` | Detect each text's domain, then score it |
-| `POST /v1/predict/{domain}` | Score texts from a known domain |
-| `GET /health` | Status and domain list |
-
-```json
-{"texts": ["URGENT: verify your account"]}
-```
-
 Each prediction has `domain`, `domain_confidence`, `fraud_probability`, `threshold` and `is_fraud`.
-The API has no authentication and listens on localhost only; put it behind a gateway before exposing
-it. Allowed browser origins are set in `serve.cors_origins`.
+Without `--domain`, each text's domain is detected first. The device is chosen as for training, so
+`train.device=cpu` applies here too.
+
+## Upgrading libraries
+
+[`pyproject.toml`](pyproject.toml) lists exact versions that were tested together, so an installation
+does not change by itself. To upgrade, raise them there, run `python install.py` and then the tests.
+Do not upgrade in the middle of an experiment: other versions can round differently.
 
 ## Layout
 
@@ -229,7 +223,7 @@ src/fraud_detector/
   training/        losses, loop, checkpoint, interrupt, pipeline
   evaluation/      metrics, calibration, scoring, baseline, bootstrap
   experiment/      multi-seed, multi-split runner, parallel trainings, results tables
-  inference/       bundle, predictor, export, api
+  inference/       bundle, predictor, export
   hardware.py      device, cores and memory; plan for parallel trainings (benchmark.py)
   fast.py          faster attention and CPU dropout, same results and parameters
   files.py         power-loss-safe writes, locking

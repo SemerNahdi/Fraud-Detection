@@ -159,6 +159,11 @@ class MultiDomainFraudModel(nn.Module):
             if name.startswith(tuple(owned)) or ("lora_" in name and f".{variant}." in name)
         }
 
+    def head_state(self) -> dict[str, torch.Tensor]:
+        """The classifier heads of all variants, by parameter name."""
+        prefixes = ("fraud_heads.", "domain_head.")
+        return {k: v for k, v in self.state_dict().items() if k.startswith(prefixes)}
+
     def load_variant_state(self, variant: str, state: dict[str, torch.Tensor]) -> None:
         current = self.variant_state(variant)
         if set(current) != set(state):

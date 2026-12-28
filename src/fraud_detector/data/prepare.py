@@ -7,11 +7,11 @@ from pathlib import Path
 
 import numpy as np
 
-from ..config import DOMAINS, SPLITS, Config
+from ..config import DOMAIN_TO_ID, DOMAINS, SPLITS, Config
 from ..errors import DataError
 from ..files import read_json, write_durable, write_json
 from ..logs import EventLogger
-from .ingest import Example, load_raw
+from .ingest import Example, load_raw, raw_files
 from .preprocess import clean_text
 from .split import assert_no_leakage, assign_groups, assign_splits
 
@@ -44,7 +44,7 @@ def _deduplicate(examples: list[Example], clean: list[str], groups: list[int]):
 
 def prepare(cfg: Config) -> dict:
     """Write ``{train,validation,test}.jsonl`` and return the manifest."""
-    raw_digest = _raw_digest(cfg.paths.raw_dir)
+    identity = _identity(cfg)
     examples = load_raw(cfg.paths.raw_dir)
     clean = [clean_text(e.text) for e in examples]
     groups = assign_groups(examples, clean, cfg.data.near_duplicate_threshold)
@@ -62,7 +62,7 @@ def prepare(cfg: Config) -> dict:
                 {"domain": example.domain, "label": example.label, "group": group, "text": text}
             )
     if not published:
-        assert_no_leakage({name: {r["group"] for r in rows[name]} for name in SPLITS})
+        _check_leakage(rows)
     _check_labels(rows)
 
     out = cfg.paths.processed_dir
@@ -73,9 +73,7 @@ def prepare(cfg: Config) -> dict:
         hashes[name] = hashlib.sha256(payload).hexdigest()
     counts = {name: {d: _count(rows[name], d) for d in DOMAINS} for name in SPLITS}
     manifest = {
-        "data": cfg.data.model_dump(mode="json"),
-        "seed": cfg.train.seed,
-        "raw_sha256": raw_digest,
+        **identity,
         "dropped": dict(dropped),
         "counts": counts,
         "sha256": hashes,
@@ -86,12 +84,17 @@ def prepare(cfg: Config) -> dict:
     return manifest
 
 
-def _raw_digest(raw_dir: Path) -> str:
+def _identity(cfg: Config) -> dict:
+    """The part of the manifest that says what the prepared data was made from."""
     digest = hashlib.sha256()
-    for path in (raw_dir / d / f"{s}.jsonl" for d in DOMAINS for s in SPLITS):
+    for path, _, _ in raw_files(cfg.paths.raw_dir):
         if path.is_file():  # load_raw reports missing files
             digest.update(hashlib.sha256(path.read_bytes()).digest())
-    return digest.hexdigest()
+    return {
+        "data": cfg.data.model_dump(mode="json"),
+        "seed": cfg.train.seed,
+        "raw_sha256": digest.hexdigest(),
+    }
 
 
 def prepare_if_needed(cfg: Config) -> None:
@@ -101,12 +104,7 @@ def prepare_if_needed(cfg: Config) -> None:
     library is upgraded in between.
     """
     manifest = read_json(cfg.paths.processed_dir / _MANIFEST) or {}
-    wanted = {
-        "data": cfg.data.model_dump(mode="json"),
-        "seed": cfg.train.seed,
-        "raw_sha256": _raw_digest(cfg.paths.raw_dir),
-    }
-    if all(manifest.get(key) == value for key, value in wanted.items()):
+    if all(manifest.get(key) == value for key, value in _identity(cfg).items()):
         try:
             load_prepared(cfg.paths.processed_dir)
             return
@@ -126,6 +124,16 @@ def _check_labels(rows: dict[str, list[dict]]) -> None:
             counts = _count(rows[name], domain)
             if not all(counts.values()):
                 raise DataError(f"{domain}/{name} needs both labels, got {counts}")
+
+
+def _check_leakage(rows: dict[str, list[dict]]) -> None:
+    assert_no_leakage({name: {r["group"] for r in rows[name]} for name in SPLITS})
+
+
+def labels_and_domains(rows: list[dict]) -> tuple[np.ndarray, np.ndarray]:
+    """The label and the domain id of every row."""
+    labels = np.array([r["label"] for r in rows], dtype=np.int64)
+    return labels, np.array([DOMAIN_TO_ID[r["domain"]] for r in rows], dtype=np.int64)
 
 
 def seen_in_training(rows: dict[str, list[dict]]) -> np.ndarray:
@@ -153,6 +161,6 @@ def load_prepared(processed_dir: Path) -> tuple[dict[str, list[dict]], str]:
     if manifest["data"]["split_strategy"] == "published":
         log.warning("test_split_contains_training_copies", rows=int(seen_in_training(rows).sum()))
     else:
-        assert_no_leakage({name: {r["group"] for r in rows[name]} for name in SPLITS})
+        _check_leakage(rows)
     digest = hashlib.sha256("".join(manifest["sha256"][n] for n in SPLITS).encode())
     return rows, digest.hexdigest()[:16]

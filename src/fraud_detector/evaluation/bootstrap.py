@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..config import DOMAINS
+from .calibration import tie_cuts
 
 METRICS = ("fraud_f1", "fraud_f1_argmax", "class_macro_f1", "average_precision")
 
@@ -44,8 +45,7 @@ def _f1(weights: np.ndarray, truth: np.ndarray, called: np.ndarray) -> np.ndarra
 def _average_precision(weights: np.ndarray, truth: np.ndarray, probs: np.ndarray) -> np.ndarray:
     order = np.argsort(-probs, kind="stable")
     ranked = probs[order]
-    # Rows with equal scores enter together.
-    cuts = np.flatnonzero(np.append(ranked[1:] < ranked[:-1], True))
+    cuts = tie_cuts(ranked)
     weights = weights[:, order].astype(np.float64)
     flagged = np.cumsum(weights, axis=1)[:, cuts]
     hits = np.cumsum(weights * truth[order], axis=1)[:, cuts]

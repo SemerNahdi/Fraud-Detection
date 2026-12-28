@@ -1,4 +1,4 @@
-"""Expected failures. The CLI and API turn these into clean messages; anything else is a bug."""
+"""Expected failures. The CLI turns these into clean messages; anything else is a bug."""
 
 
 class FraudDetectorError(Exception):

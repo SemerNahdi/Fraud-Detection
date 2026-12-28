@@ -21,20 +21,40 @@ from .training.interrupt import request_stop
 log = EventLogger("supervisor")
 
 EXIT_PERMANENT, EXIT_TEMPORARY, EXIT_STOPPED = 2, 75, 130
-_COMMAND = [sys.executable, "-m", "fraud_detector.cli"]
-_POLL_SECONDS = 1.0
+COMMAND = [sys.executable, "-m", "fraud_detector.cli"]
+POLL_SECONDS = 1.0
 _BACKOFF_SECONDS = (5, 15, 60, 120, 300, 600)
 # Crashes in a row without a single new checkpoint. Temporary problems do not count.
 _MAX_FRUITLESS = 6
+STALL_MINUTES = 30  # without any progress, after which a process counts as hung
 _LOCK_NAME = "supervisor.lock"
 OWNER_VARIABLE = "FRAUD_DETECTOR_OWNER"
 # To finish and save a training step, which takes seconds on a CPU.
 GRACE_SECONDS = 30
 
 
-def supervise(
-    arguments: list[str], directory: Path, stall_minutes: float, backoff=_BACKOFF_SECONDS
-) -> int:
+class StallWatch:
+    """Notices when a process stops touching its heartbeat file.
+
+    Counted in polls, not clock time: a computer waking from sleep must not look stalled.
+    """
+
+    def __init__(self, beat: Path, polls: float):
+        self._beat, self._polls = beat, polls
+        self._silent, self._last = 0, None
+
+    def stalled(self) -> bool:
+        """Call once per poll. True after ``polls`` of them in a row without a beat."""
+        try:
+            current = self._beat.stat().st_mtime_ns
+        except OSError:
+            current = self._last
+        self._silent = 0 if current != self._last else self._silent + 1
+        self._last = current
+        return self._silent >= self._polls
+
+
+def supervise(arguments: list[str], directory: Path, stall_minutes: float) -> int:
     """Run ``python -m fraud_detector.cli <arguments>`` until it ends for good; its exit code.
 
     Output is appended to ``directory/log.jsonl`` by the child itself and only copied to the
@@ -42,7 +62,7 @@ def supervise(
     """
     with exclusive_lock(directory / _LOCK_NAME):
         owner = set_owner(directory / _LOCK_NAME)
-        return _supervise(arguments, directory, stall_minutes, backoff, owner)
+        return _supervise(arguments, directory, stall_minutes, owner)
 
 
 def follow_parent() -> None:
@@ -62,7 +82,7 @@ def follow_parent() -> None:
     threading.Thread(target=watch, daemon=True).start()
 
 
-def _supervise(arguments: list[str], directory: Path, stall_minutes: float, backoff, owner) -> int:
+def _supervise(arguments: list[str], directory: Path, stall_minutes: float, owner: str) -> int:
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, signal.SIG_IGN)  # inherited by the child
     child: subprocess.Popen | None = None
@@ -80,14 +100,14 @@ def _supervise(arguments: list[str], directory: Path, stall_minutes: float, back
             signal.signal(getattr(signal, name), stop)
 
     log_path, beat = directory / "log.jsonl", directory / "heartbeat"
-    failures = 0
+    failures = crashes = 0  # failures include outages and set the delay; only crashes end the job
     while True:
         before = progress(directory)
         beat.touch()
         with log_path.open("ab") as output:
             position = output.seek(0, os.SEEK_END)
             child = subprocess.Popen(
-                [*_COMMAND, *arguments],
+                [*COMMAND, *arguments],
                 stdin=subprocess.DEVNULL,
                 stdout=output,
                 stderr=subprocess.STDOUT,
@@ -107,40 +127,34 @@ def _supervise(arguments: list[str], directory: Path, stall_minutes: float, back
             return code
 
         if progress(directory) != before:
-            failures = 0
+            failures = crashes = 0
         failures += 1
-        if failures >= _MAX_FRUITLESS and code != EXIT_TEMPORARY:
+        crashes += code != EXIT_TEMPORARY
+        if crashes >= _MAX_FRUITLESS:
             raise TrainingError(
-                f"Gave up after {failures} crashes in a row without progress; the reason is at "
+                f"Gave up after {crashes} crashes in a row without progress; the reason is at "
                 f"the end of {log_path}. Finished work is kept: run the same command to retry."
             )
-        delay = backoff[min(failures, len(backoff)) - 1]
+        delay = _BACKOFF_SECONDS[min(failures, len(_BACKOFF_SECONDS)) - 1]
         log.warning("restarting", exit_code=code, failures=failures, in_seconds=delay)
         waited = 0.0
         while waited < delay and not stopping:
-            time.sleep(min(_POLL_SECONDS, delay - waited))
-            waited += _POLL_SECONDS
+            time.sleep(min(POLL_SECONDS, delay - waited))
+            waited += POLL_SECONDS
         if stopping:
             return EXIT_STOPPED
 
 
 def _watch(child, beat: Path, log_path: Path, position: int, stall_seconds: float) -> int:
     """Wait for the child, copying its output to the screen. Kill it if it stops advancing."""
-    silent, last = 0.0, None
+    watch = StallWatch(beat, stall_seconds / POLL_SECONDS)
     while True:
         code = child.poll()
         position = _echo(log_path, position)
         if code is not None:
             return code
-        time.sleep(_POLL_SECONDS)
-        try:
-            current = beat.stat().st_mtime_ns
-        except OSError:
-            current = last
-        # Counted in polls, not clock time: a computer waking from sleep must not look stalled.
-        silent = 0.0 if current != last else silent + _POLL_SECONDS
-        last = current
-        if silent >= stall_seconds:
+        time.sleep(POLL_SECONDS)
+        if watch.stalled():
             log.warning("stalled_and_killed", minutes=round(stall_seconds / 60, 1))
             child.kill()
             child.wait()

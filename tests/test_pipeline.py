@@ -6,17 +6,14 @@ import shutil
 import numpy as np
 import pytest
 import torch
-from fastapi.testclient import TestClient
 
 from conftest import FRAUD_WORDS, TOPICS
 from fraud_detector import cli, fast
 from fraud_detector.config import DOMAINS, SHARED
 from fraud_detector.errors import BundleError, DataError, InputError, TrainingError
 from fraud_detector.evaluation.baseline import baseline
-from fraud_detector.inference.api import create_app
 from fraud_detector.inference.export import export_onnx
 from fraud_detector.inference.predictor import FraudPredictor
-from fraud_detector.logs import configure_logging
 from fraud_detector.training import loop, pipeline
 from fraud_detector.training.checkpoint import read_checkpoint
 
@@ -72,34 +69,6 @@ def test_onnx_matches_torch(trained, predictor):
     for a, b in zip(predictor.predict(texts), onnx.predict(texts), strict=True):
         assert a.domain == b.domain
         assert a.fraud_probability == pytest.approx(b.fraud_probability, abs=1e-3)
-
-
-def test_api(trained, predictor):
-    client = TestClient(create_app(predictor, trained.serve), raise_server_exceptions=False)
-    assert client.get("/health").json()["domains"] == list(DOMAINS)
-    body = {"texts": [FRAUD["sms"]]}
-    assert client.post("/v1/predict", json=body).json()["predictions"][0]["domain"] == "sms"
-    named = client.post("/v1/predict/phishing", json=body)
-    assert named.json()["predictions"][0]["domain"] == "phishing"
-    assert client.post("/v1/predict/emails", json=body).status_code == 422
-    for texts in ([], [""], ["  "], ["x"] * (trained.serve.max_texts + 1)):
-        assert client.post("/v1/predict", json={"texts": texts}).status_code == 422
-
-
-def test_api_never_leaks_request_text_on_failure(trained, capsys):
-    configure_logging()
-
-    class Broken:
-        def predict(self, texts, domain):
-            raise RuntimeError(f"secret {texts[0]}")
-
-    client = TestClient(create_app(Broken(), trained.serve))
-    response = client.post("/v1/predict", json={"texts": ["private"]})
-    assert response.status_code == 500
-    logged = capsys.readouterr().err
-    assert "request_failed" in logged and "RuntimeError" in logged
-    for output in (response.text, logged):
-        assert "private" not in output and "secret private" not in output
 
 
 def test_interrupted_training_resumes_to_identical_weights(make_config, tmp_path, monkeypatch):

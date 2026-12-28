@@ -172,19 +172,19 @@ def test_the_installer_picks_a_build_the_driver_supports(monkeypatch, driver, ex
 @pytest.fixture
 def pool(tmp_path, monkeypatch):
     """Run a script instead of the real program. ``n`` counts the starts of this run."""
-    monkeypatch.setattr(parallel, "_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(parallel, "POLL_SECONDS", 0.05)
 
-    def start(body, names=("a", "b", "c"), workers=2):
+    def start(body, names=("a", "b", "c"), workers=2, stall_minutes=30):
         script = (
             "import os,sys,time,pathlib\n"
             f"d=pathlib.Path({str(tmp_path)!r})/sys.argv[-1]; c=d/'starts'\n"
             "n=int(c.read_text())+1 if c.exists() else 1; c.write_text(str(n))\n" + body
         )
-        monkeypatch.setattr(parallel, "_COMMAND", [sys.executable, "-c", script])
+        monkeypatch.setattr(parallel, "COMMAND", [sys.executable, "-c", script])
         done = []
         plan = Plan("cpu", workers, 1)
         parallel.train_in_parallel(
-            list(names), tmp_path, tmp_path / "settings.json", plan, done.append
+            list(names), tmp_path, tmp_path / "settings.json", plan, done.append, stall_minutes
         )
         starts = {n: int((tmp_path / n / "starts").read_text()) for n in names}
         return sorted(done), starts
@@ -201,9 +201,8 @@ def test_a_run_that_only_crashes_is_left_to_the_caller(pool):
     assert pool("if d.name=='b': os._exit(1)") == (["a", "c"], {"a": 1, "b": 1, "c": 1})
 
 
-def test_a_hung_run_is_killed(pool, monkeypatch):
-    monkeypatch.setattr(parallel, "_STALL_SECONDS", 3)
-    assert pool("if d.name=='b': time.sleep(600)")[0] == ["a", "c"]
+def test_a_hung_run_is_killed(pool):
+    assert pool("if d.name=='b': time.sleep(600)", stall_minutes=0.05)[0] == ["a", "c"]
 
 
 def test_an_outage_ends_all_runs_for_now(pool, monkeypatch):
@@ -231,8 +230,16 @@ def test_a_run_that_fails_in_parallel_is_retried_alone(make_config, tmp_path, mo
         "experiment.parallel_runs=2",
         "train.max_steps=2",
     )
-    monkeypatch.setattr(parallel, "_COMMAND", [sys.executable, "-c", "raise SystemExit(1)"])
-    assert runner.run_experiment(cfg).exists()
+    monkeypatch.setattr(parallel, "COMMAND", [sys.executable, "-c", "raise SystemExit(1)"])
+    limits, real = [], runner.train_in_parallel
+
+    def spy(*arguments):
+        limits.append(arguments[-1])
+        real(*arguments)
+
+    monkeypatch.setattr(runner, "train_in_parallel", spy)
+    assert runner.run_experiment(cfg, stall_minutes=45).exists()
+    assert limits == [45]
     assert len(list((tmp_path / "x").rglob("predictions.npz"))) == 2
     with pytest.raises(ConfigError):
         runner.run_one(with_overrides(cfg, []), "official/stacked/seed-07")

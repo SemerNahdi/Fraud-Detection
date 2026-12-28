@@ -4,15 +4,13 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
-from typing import TypeVar
 
 from .errors import TemporaryError
 from .logs import EventLogger, heartbeat
 
 log = EventLogger("network")
-T = TypeVar("T")
 _DELAYS = (2, 5, 15, 30, 60)
-_HTTP_LIBRARIES = ("httpx", "httpcore", "requests", "urllib3")
+_BEAT_SECONDS = 30
 _CONNECTION_WORDS = ("Connect", "Timeout", "Protocol", "Network", "Read", "Chunked", "SSL")
 
 
@@ -28,7 +26,7 @@ def is_connection_problem(error: BaseException | None) -> bool:
         kind = type(error)
         if isinstance(error, (ConnectionError, TimeoutError)) or (
             kind.__name__ in ("LocalEntryNotFoundError", "OfflineModeIsEnabled", "gaierror")
-            or kind.__module__.startswith(_HTTP_LIBRARIES)
+            or kind.__module__.startswith("httpx")  # the hub client's HTTP library
             and any(word in kind.__name__ for word in _CONNECTION_WORDS)
         ):
             return True
@@ -37,12 +35,12 @@ def is_connection_problem(error: BaseException | None) -> bool:
 
 
 @contextmanager
-def _alive(seconds: float = 30):
+def _alive():
     """A slow download is not a hang. A dead one ends by itself: see the package's __init__."""
     finished = threading.Event()
 
     def beat():
-        while not finished.wait(seconds):
+        while not finished.wait(_BEAT_SECONDS):
             heartbeat()
 
     threading.Thread(target=beat, daemon=True).start()
@@ -52,7 +50,7 @@ def _alive(seconds: float = 30):
         finished.set()
 
 
-def with_retries(action: Callable[[], T], what: str) -> T:
+def with_retries[T](action: Callable[[], T], what: str) -> T:
     """Retry connection problems for about two minutes, then raise TemporaryError.
 
     Any other error is raised at once.
