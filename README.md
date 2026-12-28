@@ -233,6 +233,7 @@ src/fraud_detector/
 install.py         installs everything with the right PyTorch build
 tests/             offline; a tiny random DeBERTa trained on all seven domains
 notebooks/         exploratory analysis (pip install -e .[eda])
+  original/        the first notebooks, replaced by the package; kept for traceability
 ```
 
 Run the tests with `python -m pytest`.
