@@ -6,18 +6,16 @@ import shutil
 import numpy as np
 import pytest
 import torch
-from fastapi.testclient import TestClient
 
 from conftest import FRAUD_WORDS, TOPICS
-from fraud_detector import cli
+from fraud_detector import cli, fast
 from fraud_detector.config import DOMAINS, SHARED
 from fraud_detector.errors import BundleError, DataError, InputError, TrainingError
 from fraud_detector.evaluation.baseline import baseline
-from fraud_detector.inference.api import create_app
 from fraud_detector.inference.export import export_onnx
 from fraud_detector.inference.predictor import FraudPredictor
-from fraud_detector.logs import configure_logging
 from fraud_detector.training import loop, pipeline
+from fraud_detector.training.checkpoint import read_checkpoint
 
 FRAUD = {d: f"{topic} {topic} {' '.join(FRAUD_WORDS)}" for d, topic in TOPICS.items()}
 
@@ -73,34 +71,6 @@ def test_onnx_matches_torch(trained, predictor):
         assert a.fraud_probability == pytest.approx(b.fraud_probability, abs=1e-3)
 
 
-def test_api(trained, predictor):
-    client = TestClient(create_app(predictor, trained.serve), raise_server_exceptions=False)
-    assert client.get("/health").json()["domains"] == list(DOMAINS)
-    body = {"texts": [FRAUD["sms"]]}
-    assert client.post("/v1/predict", json=body).json()["predictions"][0]["domain"] == "sms"
-    named = client.post("/v1/predict/phishing", json=body)
-    assert named.json()["predictions"][0]["domain"] == "phishing"
-    assert client.post("/v1/predict/emails", json=body).status_code == 422
-    for texts in ([], [""], ["  "], ["x"] * (trained.serve.max_texts + 1)):
-        assert client.post("/v1/predict", json={"texts": texts}).status_code == 422
-
-
-def test_api_never_leaks_request_text_on_failure(trained, capsys):
-    configure_logging()
-
-    class Broken:
-        def predict(self, texts, domain):
-            raise RuntimeError(f"secret {texts[0]}")
-
-    client = TestClient(create_app(Broken(), trained.serve))
-    response = client.post("/v1/predict", json={"texts": ["private"]})
-    assert response.status_code == 500
-    logged = capsys.readouterr().err
-    assert "request_failed" in logged and "RuntimeError" in logged
-    for output in (response.text, logged):
-        assert "private" not in output and "secret private" not in output
-
-
 def test_interrupted_training_resumes_to_identical_weights(make_config, tmp_path, monkeypatch):
     small = ("train.shared.epochs=2", "train.shared.evals_per_epoch=3", "train.domain.epochs=1")
     straight, resumed = (make_config(tmp_path / n, *small) for n in ("straight", "resumed"))
@@ -111,7 +81,7 @@ def test_interrupted_training_resumes_to_identical_weights(make_config, tmp_path
     def crash_after_second_evaluation(path, state):
         save(path, state)
         calls.append(path.name)
-        if calls.count("last.pt") == 2:
+        if len(calls) == 2:
             raise KeyboardInterrupt
 
     monkeypatch.setattr(loop, "save_checkpoint", crash_after_second_evaluation)
@@ -122,7 +92,7 @@ def test_interrupted_training_resumes_to_identical_weights(make_config, tmp_path
 
     for variant in (SHARED, *DOMAINS):
         a, b = (
-            torch.load(c.paths.checkpoint_dir / variant / "last.pt", weights_only=True)
+            read_checkpoint(c.paths.checkpoint_dir / variant / "last.pt")
             for c in (straight, resumed)
         )
         assert a["progress"] == b["progress"]
@@ -131,7 +101,7 @@ def test_interrupted_training_resumes_to_identical_weights(make_config, tmp_path
 
 def test_token_budget_does_not_change_what_is_learned(make_config, tmp_path, monkeypatch):
     # Splitting a batch changes the random draws, including those of the backbone's own dropout.
-    monkeypatch.setattr(torch.nn.Dropout, "forward", lambda self, x: x)
+    monkeypatch.setattr(fast._FastDropout, "forward", lambda self, x: x)
     settings = (
         "train.max_steps=6",
         "train.batch_size=32",
@@ -143,7 +113,7 @@ def test_token_budget_does_not_change_what_is_learned(make_config, tmp_path, mon
     for cfg in (whole, split):
         pipeline.train(cfg)
     a, b = (
-        torch.load(c.paths.checkpoint_dir / SHARED / "last.pt", weights_only=True)["model"]
+        read_checkpoint(c.paths.checkpoint_dir / SHARED / "last.pt")["model"]
         for c in (whole, split)
     )
     assert all(torch.allclose(a[k], b[k], atol=1e-4) for k in a)
@@ -159,7 +129,7 @@ def test_a_useless_domain_adapter_falls_back_to_the_shared_model(trained, tmp_pa
     )
     shutil.copytree(trained.paths.checkpoint_dir / SHARED, paths.checkpoint_dir / SHARED)
     pipeline.train(trained.model_copy(update={"paths": paths}))
-    best = torch.load(paths.checkpoint_dir / "sms" / "best.pt", weights_only=True)["model"]
+    best = read_checkpoint(paths.checkpoint_dir / "sms" / "last.pt")["best"]
     assert all(not v.any() for k, v in best.items() if "lora_B" in k)
 
 

@@ -1,2 +1,2 @@
 # Dependencies are declared once, in pyproject.toml.
--e .[serve,onnx,dev]
+-e .[onnx,dev]

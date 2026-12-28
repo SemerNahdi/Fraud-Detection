@@ -33,6 +33,11 @@ def margin(fraud_logits: np.ndarray) -> np.ndarray:
     return (fraud_logits[:, 1] - fraud_logits[:, 0]).astype(np.float64)
 
 
+def tie_cuts(ranked: np.ndarray) -> np.ndarray:
+    """Where descending scores can be cut: rows with equal scores stay together."""
+    return np.flatnonzero(np.append(ranked[1:] < ranked[:-1], True))
+
+
 def best_threshold(labels: np.ndarray, probs: np.ndarray) -> float:
     """The cut with the highest mean F1 of both classes, midway between neighbouring scores.
 
@@ -47,8 +52,7 @@ def best_threshold(labels: np.ndarray, probs: np.ndarray) -> float:
     cleared_right = total - flagged - (fraud - hits)
     honest_f1 = 2 * cleared_right / np.maximum(1, 2 * total - flagged - fraud)
     f1 = fraud_f1 + honest_f1
-    # Rows with equal scores are flagged together, so only the last of each tie is a real cut.
-    cuts = np.flatnonzero(np.append(ranked[1:] < ranked[:-1], True))
+    cuts = tie_cuts(ranked)
     best = cuts[np.argmax(f1[cuts])]
     return float((ranked[best] + ranked[best + 1]) / 2) if best + 1 < len(ranked) else 0.0
 

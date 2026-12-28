@@ -5,6 +5,7 @@ A domain variant runs the frozen shared adapter plus that domain's own adapter, 
 domain adapter learns only a correction on top of the cross-domain model.
 """
 
+from pathlib import Path
 from typing import NamedTuple
 
 import torch
@@ -13,7 +14,17 @@ from torch import nn
 from transformers import AutoModel, AutoTokenizer
 
 from .config import DOMAINS, SHARED, ModelConfig
-from .errors import ConfigError
+from .errors import ConfigError, TemporaryError
+from .logs import EventLogger
+from .network import with_retries
+
+log = EventLogger("model")
+
+# Without a fixed revision, an upstream change could swap the backbone in the middle of a run.
+_REVISIONS = {
+    "microsoft/deberta-v3-small": "a36c739020e01763fe789b4b85e2df55d6180012",
+    "microsoft/deberta-v3-base": "8ccc9b6f36199bec6961081d44eb72fb3f7353f3",
+}
 
 VARIANTS: tuple[str, ...] = (SHARED, *DOMAINS)
 
@@ -43,22 +54,45 @@ def mean_pool(hidden: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tenso
     return (hidden.float() * mask).sum(dim=1) / mask.sum(dim=1)
 
 
-def load_backbone(cfg: ModelConfig) -> nn.Module:
+def _load(loader, source: str, revision: str | None, **options):
+    """Load from the local copy if there is one, so a finished download needs no network."""
+    revision = revision or _REVISIONS.get(source)
+
+    def load(**extra):
+        return loader.from_pretrained(source, revision=revision, **options, **extra)
+
+    if Path(source).is_dir():
+        try:
+            return load()
+        except Exception as exc:  # incomplete or damaged files raise all kinds of errors
+            raise ConfigError(f"Cannot load '{source}': {exc}") from exc
     try:
-        # The published checkpoint is float16. Recent transformers versions keep that dtype by
-        # default, which makes the LoRA weights float16 too and training unstable.
-        return AutoModel.from_pretrained(
-            cfg.backbone, revision=cfg.backbone_revision, dtype=torch.float32
-        )
-    except (OSError, ValueError) as exc:
-        raise ConfigError(f"Cannot load backbone '{cfg.backbone}': {exc}") from exc
+        return load(local_files_only=True)
+    except Exception:  # not downloaded yet, or damaged by a power cut
+        log.info("fetching_model", source=source, revision=revision)
+    try:
+        return with_retries(load, source)
+    except TemporaryError:
+        raise
+    except Exception as exc:
+        # The hub client trusts any file it finds, so a damaged one has to be replaced explicitly.
+        log.warning("fetching_model_again", source=source, error=str(exc)[:300])
+    try:
+        return with_retries(lambda: load(force_download=True), source)
+    except TemporaryError:
+        raise
+    except Exception as exc:
+        raise ConfigError(f"Cannot load '{source}': {exc}") from exc
+
+
+def load_backbone(cfg: ModelConfig) -> nn.Module:
+    # The published checkpoint is float16. Recent transformers versions keep that dtype by
+    # default, which makes the LoRA weights float16 too and training unstable.
+    return _load(AutoModel, cfg.backbone, cfg.backbone_revision, dtype=torch.float32)
 
 
 def load_tokenizer(source: str, revision: str | None = None):
-    try:
-        return AutoTokenizer.from_pretrained(source, revision=revision)
-    except (OSError, ValueError) as exc:
-        raise ConfigError(f"Cannot load tokenizer '{source}': {exc}") from exc
+    return _load(AutoTokenizer, source, revision)
 
 
 class MultiDomainFraudModel(nn.Module):
@@ -124,6 +158,11 @@ class MultiDomainFraudModel(nn.Module):
             for name, parameter in self.named_parameters()
             if name.startswith(tuple(owned)) or ("lora_" in name and f".{variant}." in name)
         }
+
+    def head_state(self) -> dict[str, torch.Tensor]:
+        """The classifier heads of all variants, by parameter name."""
+        prefixes = ("fraud_heads.", "domain_head.")
+        return {k: v for k, v in self.state_dict().items() if k.startswith(prefixes)}
 
     def load_variant_state(self, variant: str, state: dict[str, torch.Tensor]) -> None:
         current = self.variant_state(variant)

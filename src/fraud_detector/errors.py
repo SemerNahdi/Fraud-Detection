@@ -1,4 +1,4 @@
-"""Expected failures. The CLI and API turn these into clean messages; anything else is a bug."""
+"""Expected failures. The CLI turns these into clean messages; anything else is a bug."""
 
 
 class FraudDetectorError(Exception):
@@ -23,3 +23,25 @@ class BundleError(FraudDetectorError):
 
 class InputError(FraudDetectorError):
     """A prediction request is invalid."""
+
+
+class TemporaryError(FraudDetectorError):
+    """Something outside the program is unavailable: network, disk space, GPU. Try again later."""
+
+
+class RunsFailedError(FraudDetectorError):
+    """Runs of an experiment crashed for reasons that may not repeat."""
+
+
+def is_out_of_memory(exc: BaseException) -> bool:
+    """On the CPU, PyTorch reports it as a plain RuntimeError."""
+    if isinstance(exc, MemoryError) or type(exc).__name__ == "OutOfMemoryError":
+        return True
+    text = str(exc)
+    return isinstance(exc, RuntimeError) and (
+        "not enough memory" in text or "can't allocate memory" in text
+    )
+
+
+class AlreadyRunningError(FraudDetectorError):
+    """Another process is using the same output directory."""

@@ -56,8 +56,8 @@ def test_padding_is_dynamic_and_masked():
     assert batch["attention_mask"].sum(dim=1).tolist() == [3, 10]
 
 
-def _examples(texts, domain="sms", entity=None):
-    return [Example(t, i % 2, domain, "train", entity) for i, t in enumerate(texts)]
+def _examples(texts):
+    return [Example(t, i % 2, "sms", "train") for i, t in enumerate(texts)]
 
 
 def _groups(examples):
@@ -80,11 +80,6 @@ def test_near_copies_share_a_group():
     assert a == b
     assert d == e
     assert len({a, c, d}) == 3
-
-
-def test_rows_of_one_entity_share_a_group():
-    examples = _examples(["first message here", "something else entirely"], entity="sender-1")
-    assert len(set(_groups(examples))) == 1
 
 
 def test_messages_without_words_are_not_lumped_together():

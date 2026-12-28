@@ -7,7 +7,6 @@ of the backbone.
 The int8 file is about half the size of the float one but not faster.
 """
 
-import json
 import shutil
 from pathlib import Path
 
@@ -23,6 +22,7 @@ from ..data.prepare import load_prepared
 from ..data.preprocess import encode
 from ..errors import BundleError
 from ..evaluation.calibration import margin
+from ..files import swap_directory, write_json
 from ..logs import EventLogger
 from ..model import VARIANTS, MultiDomainFraudModel, mean_pool
 from .bundle import load_bundle_tokenizer, load_info, load_model
@@ -135,7 +135,7 @@ def export_onnx(bundle_dir: Path, processed_dir: Path, quantize: bool = True) ->
     staging.mkdir()
     full = staging / ONNX_FILES["onnx"]
     example = pad(batches[SHARED][:2], pad_id)
-    axes = {0: "batch", 1: "sequence"}
+    sizes = {0: torch.export.Dim.DYNAMIC, 1: torch.export.Dim.DYNAMIC}  # batch, sequence
     with torch.inference_mode():
         torch.onnx.export(
             _ExportModel(model).eval(),
@@ -143,14 +143,9 @@ def export_onnx(bundle_dir: Path, processed_dir: Path, quantize: bool = True) ->
             str(full),
             input_names=["input_ids", "attention_mask", "variant"],
             output_names=["fraud_logits", "domain_logits"],
-            dynamic_axes={
-                "input_ids": axes,
-                "attention_mask": axes,
-                "fraud_logits": {0: "batch"},
-                "domain_logits": {0: "batch"},
-            },
-            opset_version=17,
-            dynamo=False,
+            dynamic_shapes=(sizes, sizes, None),
+            external_data=False,  # one file, weights included
+            verbose=False,
         )
     report = {"onnx": _compare(OnnxBackend(full, pad_id), reference, batches)}
     if report["onnx"]["max_logit_drift"] > _MAX_FP32_DRIFT:
@@ -169,8 +164,7 @@ def export_onnx(bundle_dir: Path, processed_dir: Path, quantize: bool = True) ->
         if not result["kept"]:
             small.unlink()
             log.warning("int8_rejected", required=_MIN_INT8_AGREEMENT, **result)
-    (staging / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    shutil.rmtree(final, ignore_errors=True)
-    staging.rename(final)
+    write_json(staging / "report.json", report)
+    swap_directory(staging, final)
     log.info("exported", path=final, **report)
     return report
